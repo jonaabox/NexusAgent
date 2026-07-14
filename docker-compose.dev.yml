@@ -1,0 +1,39 @@
+version: "3.9"
+# Docker Compose para DESARROLLO LOCAL — expone PG y Redis al host
+# En producción usar docker-compose.yml (puertos solo internos)
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: nexus_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: nexus
+      POSTGRES_PASSWORD: nexus_secret
+      POSTGRES_DB: nexusagent
+    ports:
+      - "5433:5432"
+    volumes:
+      - nexus_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nexus -d nexusagent"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: nexus_redis
+    restart: unless-stopped
+    ports:
+      - "6380:6379"
+    volumes:
+      - nexus_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  nexus_pg_data:
+  nexus_redis_data:
