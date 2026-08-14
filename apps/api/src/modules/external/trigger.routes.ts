@@ -6,13 +6,9 @@
  * The key is resolved to a Tenant; all data is automatically scoped.
  */
 import type { FastifyInstance } from 'fastify'
-import { Queue } from 'bullmq'
 import { z } from 'zod'
-import { redis } from '../../config/redis'
 import { prisma } from '../../config/database'
-import { EXECUTION_QUEUE } from '../workflows/workers/execution.worker'
-
-const executionQueue = new Queue(EXECUTION_QUEUE, { connection: redis })
+import { startWorkflowRun, WorkflowNotFoundError } from '../workflows/services/run-workflow.service'
 
 // ── Validation schemas ────────────────────────────────────────────────────────
 
@@ -42,38 +38,27 @@ export async function externalRoutes(app: FastifyInstance) {
 
     const { workflowId, context, webhookUrl, webhookSecret } = body.data
 
-    // Verify workflow belongs to this tenant
-    const workflow = await prisma.workflowDefinition.findFirst({
-      where: { id: workflowId, tenantId: tenant.id },
-    })
-    if (!workflow) return reply.status(404).send({ error: 'Workflow not found' })
+    req.log.info({
+      tag:      'external.trigger.received',
+      tenant:   tenant.slug,
+      workflowId,
+      context,
+      webhookUrl,
+    }, `[/external/trigger] payload from tenant=${tenant.slug}`)
 
-    // Create run record
-    const run = await prisma.workflowRun.create({
-      data: {
-        tenantId:     tenant.id,
+    try {
+      const result = await startWorkflowRun({
+        tenantId: tenant.id,
         workflowId,
-        externalId:   context.entityId,
-        externalType: context.entityType,
         context,
         webhookUrl,
         webhookSecret,
-        phase:        'queued',
-      },
-    })
-
-    // Enqueue execution
-    await executionQueue.add('execute', {
-      runId:      run.id,
-      tenantId:   tenant.id,
-      workflowId: workflow.id,
-    })
-
-    return reply.status(202).send({
-      runId:   run.id,
-      phase:   'queued',
-      message: 'Workflow queued for execution',
-    })
+      })
+      return reply.status(202).send(result)
+    } catch (err) {
+      if (err instanceof WorkflowNotFoundError) return reply.status(404).send({ error: 'Workflow not found' })
+      throw err
+    }
   })
 
   // GET /external/runs/:runId — poll run status

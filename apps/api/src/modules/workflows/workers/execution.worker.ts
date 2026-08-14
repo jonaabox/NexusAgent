@@ -117,6 +117,20 @@ export const executionWorker = new Worker<ExecutionJob>(
       // Check if this agent requires HITL approval
       // (Future: configurable per agent. For now: if it's the last step, mark awaiting approval)
       if (step === agentIds.length - 1) {
+        // Test-chat runs auto-approve: a human is already watching the reply live in the
+        // chat UI, and this trigger type is never used for real production runs.
+        if (context.triggerType === 'test-chat') {
+          await prisma.agentArtifact.updateMany({
+            where: { runId },
+            data:  { approved: true, approvedBy: 'test-chat', approvedAt: new Date() },
+          })
+          await prisma.workflowRun.update({
+            where: { id: runId },
+            data:  { phase: 'complete', completedAt: new Date() },
+          })
+          return
+        }
+
         await prisma.workflowRun.update({
           where: { id: runId },
           data:  { phase: 'awaiting_approval' },

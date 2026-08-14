@@ -8,6 +8,7 @@ import { useAuthStore }   from './store/useAuthStore'
 // AgentsPage, WorkflowsPage, ConnectorsPage, LogsPage are imported below
 import { AgentsPage }     from './pages/AgentsPage'
 import { WorkflowsPage }  from './pages/WorkflowsPage'
+import { ChatPage }       from './pages/ChatPage'
 import { ConnectorsPage } from './pages/ConnectorsPage'
 import { LogsPage }       from './pages/LogsPage'
 import { LoginPage }      from './pages/LoginPage'
@@ -25,6 +26,7 @@ export default function App() {
         {activePage === 'dashboard'  && <DashboardPage />}
         {activePage === 'agents'     && <AgentsPage />}
         {activePage === 'workflows'  && <WorkflowsPage />}
+        {activePage === 'chat'       && <ChatPage />}
         {activePage === 'hitl'       && <HitlPage />}
         {activePage === 'connectors' && <ConnectorsPage />}
         {activePage === 'logs'       && <LogsPage />}

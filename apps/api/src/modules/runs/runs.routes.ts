@@ -25,4 +25,31 @@ export async function runsRoutes(app: FastifyInstance) {
       completedAt:  r.completedAt,
     })))
   })
+
+  app.get('/runs/:id', { onRequest: [app.authenticate] }, async (req, reply) => {
+    const { tenantId } = req.user as { tenantId: string }
+    const { id } = req.params as { id: string }
+
+    const run = await prisma.workflowRun.findFirst({
+      where:   { id, tenantId },
+      include: { artifacts: { orderBy: { step: 'asc' } } },
+    })
+    if (!run) return reply.status(404).send({ error: 'Run not found' })
+
+    return reply.send({
+      runId:       run.id,
+      phase:       run.phase,
+      currentStep: run.currentStep,
+      error:       run.error,
+      artifacts:   run.artifacts.map((a) => ({
+        step:      a.step,
+        agentName: a.agentName,
+        agentRole: a.agentRole,
+        content:   a.content,
+        approved:  a.approved,
+      })),
+      createdAt:   run.createdAt,
+      completedAt: run.completedAt,
+    })
+  })
 }

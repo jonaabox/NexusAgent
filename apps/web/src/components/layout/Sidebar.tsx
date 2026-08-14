@@ -1,6 +1,6 @@
 import { useAuthStore } from '../../store/useAuthStore'
 
-export type Page = 'dashboard' | 'agents' | 'workflows' | 'hitl' | 'connectors' | 'logs' | 'settings'
+export type Page = 'dashboard' | 'agents' | 'workflows' | 'chat' | 'hitl' | 'connectors' | 'logs' | 'settings'
 
 interface SidebarProps {
   activePage: Page
@@ -11,6 +11,7 @@ const navItems: { id: Page; label: string; icon: string }[] = [
   { id: 'dashboard',  label: 'Dashboard',    icon: '⬡' },
   { id: 'agents',     label: 'Agentes',      icon: '◈' },
   { id: 'workflows',  label: 'Flujos',       icon: '⇢' },
+  { id: 'chat',       label: 'Chat de prueba', icon: '◇' },
   { id: 'hitl',       label: 'Aprobaciones', icon: '◎' },
   { id: 'connectors', label: 'Conectores',   icon: '⊕' },
   { id: 'logs',       label: 'Logs',         icon: '≡' },

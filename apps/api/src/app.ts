@@ -13,6 +13,7 @@ import { hitlRoutes }        from './modules/hitl/hitl.routes'
 import { agentsRoutes }      from './modules/agents/agents.routes'
 import { skillsRoutes }      from './modules/skills/skills.routes'
 import { workflowsRoutes }   from './modules/workflows/workflows.routes'
+import { chatTestRoutes }    from './modules/workflows/chat-test.routes'
 import { connectorsRoutes }  from './modules/connectors/connectors.routes'
 
 export async function buildApp() {
@@ -48,6 +49,7 @@ export async function buildApp() {
   await app.register(agentsRoutes,     { prefix })
   await app.register(skillsRoutes,     { prefix })
   await app.register(workflowsRoutes,  { prefix })
+  await app.register(chatTestRoutes,   { prefix })
   await app.register(connectorsRoutes, { prefix })
 
   // Health check

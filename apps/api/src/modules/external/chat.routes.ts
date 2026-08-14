@@ -45,6 +45,10 @@ const ChatBody = z.object({
   tools:        z.array(ToolSchema).optional(),
   systemPrompt: z.string().optional(),
   agencyName:   z.string().optional(),
+  // Permite al caller elegir el modelo para este turno puntual (ej: un modelo
+  // chico/rápido para clasificación sin tools, uno grande para tool-calling
+  // complejo) en vez de usar siempre el default del tenant/env.
+  modelId:      z.string().optional(),
 })
 
 export async function chatRoutes(app: FastifyInstance) {
@@ -55,7 +59,16 @@ export async function chatRoutes(app: FastifyInstance) {
     const parsed = ChatBody.safeParse(req.body)
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() })
 
-    const { messages, tools, systemPrompt, agencyName } = parsed.data
+    const { messages, tools, systemPrompt, agencyName, modelId } = parsed.data
+
+    req.log.info({
+      tag:      'external.chat.received',
+      tenant:   tenant.slug,
+      agencyName,
+      systemPrompt,
+      messages,
+      tools,
+    }, `[/external/chat] payload from tenant=${tenant.slug}`)
 
     // Inject system prompt if first message isn't already system
     const llmMessages: LLMMessage[] = messages[0]?.role === 'system'
@@ -72,8 +85,8 @@ export async function chatRoutes(app: FastifyInstance) {
 
     const agentCfg = defaultAgent?.modelConfig as any
     const modelConfig = {
-      // Chat uses the fast 8B model by default (CHAT_MODEL_ID); full agents use DEFAULT_MODEL_ID
-      modelId: agentCfg?.modelId  ?? env.CHAT_MODEL_ID,
+      // modelId explícito del caller > modelo del agente del tenant > default (CHAT_MODEL_ID)
+      modelId: modelId ?? agentCfg?.modelId ?? env.CHAT_MODEL_ID,
       apiKey:  agentCfg?.apiKey   || env.NVIDIA_API_KEY,
       baseUrl: agentCfg?.baseUrl  ?? env.NVIDIA_BASE_URL,
     }
