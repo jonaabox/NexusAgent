@@ -1,5 +1,8 @@
+import 'dotenv/config'
 import { PrismaClient } from '@prisma/client'
 import * as argon2 from 'argon2'
+import { encryptSecret } from '../src/utils/secrets'
+import { env } from '../src/config/env'
 
 const prisma = new PrismaClient()
 
@@ -51,7 +54,8 @@ async function main() {
       roleName:     'Seguimiento de Leads',
       systemPrompt: 'Eres un agente especializado en seguimiento de leads inmobiliarios. Analizá el contexto del lead y generá un mensaje de seguimiento personalizado, cordial y profesional. Respondé siempre en español. El mensaje debe ser breve (máximo 3 párrafos) y terminar con una propuesta de acción concreta.',
       modelId:      'meta/llama-3.3-70b-instruct',
-      modelConfig:  { modelId: 'meta/llama-3.3-70b-instruct', apiKey: '', baseUrl: 'https://integrate.api.nvidia.com/v1', temperature: 0.4, topP: 0.7, maxTokens: 1024 },
+      modelConfig:  { modelId: 'meta/llama-3.3-70b-instruct', baseUrl: 'https://integrate.api.nvidia.com/v1', temperature: 0.4, topP: 0.7, maxTokens: 1024 },
+      apiKeyEncrypted: env.NVIDIA_API_KEY ? encryptSecret(env.NVIDIA_API_KEY) : null,
       skillIds:     [],
     },
   })

@@ -6,7 +6,14 @@ const schema = z.object({
   JWT_SECRET:               z.string().min(32),
   JWT_EXPIRES_IN:           z.string().default('15m'),
   REFRESH_TOKEN_EXPIRES_IN: z.string().default('7d'),
-  FIELD_ENCRYPTION_KEY:     z.string().length(64),
+  // 64 hex chars = 32 bytes para AES-256-GCM. El `.refine` rechaza el caso
+  // trivial de "todos los caracteres iguales" (ej. 64 ceros) — no es un
+  // catálogo de claves prohibidas, sólo cierra la puerta más obvia a una
+  // clave decorativa que deja el cifrado de agentes y conectores sin efecto.
+  FIELD_ENCRYPTION_KEY:     z.string().length(64).refine(
+    (value) => !/^(.)\1*$/.test(value),
+    { message: 'FIELD_ENCRYPTION_KEY no puede ser un valor trivial (todos los caracteres iguales) — generá una clave real con `openssl rand -hex 32`' },
+  ),
   PORT:                     z.coerce.number().default(3002),
   API_PREFIX:               z.string().default('/api/v1'),
   CORS_ORIGIN:              z.string().default('http://localhost:5174'),

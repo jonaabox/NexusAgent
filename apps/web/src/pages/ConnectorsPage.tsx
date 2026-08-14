@@ -1,44 +1,50 @@
 import { useEffect, useState } from 'react'
 import { apiClient } from '../api/client'
+import { isSecretField } from '@nexus/agent-core'
 import type { ConnectorInstance, ConnectorType } from '@nexus/agent-core'
 
 // ── Config field definitions per connector type ───────────────────────────────
+//
+// Sólo presentación acá (label, placeholder, orden). Qué campo es secreto lo
+// decide `isSecretField` de `agent-core` (default-deny) — ver
+// `packages/agent-core/src/connectors/secret-fields.ts`. El backend nunca
+// devuelve el valor de un campo secreto: sólo confirma si está cargado vía
+// `secretsSet`.
 
 interface FieldDef {
   key:    string
   label:  string
-  secret?: boolean
   placeholder?: string
 }
 
 const CONNECTOR_FIELDS: Record<string, FieldDef[]> = {
   telegram:      [
-    { key: 'botToken',        label: 'Bot Token',         secret: true,  placeholder: '1234567890:ABCdef...' },
+    { key: 'botToken',        label: 'Bot Token',                         placeholder: '1234567890:ABCdef...' },
     { key: 'chatId',          label: 'Chat ID',                           placeholder: '-1001234567890' },
   ],
   slack:         [
-    { key: 'webhookUrl',      label: 'Webhook URL',       secret: true,  placeholder: 'https://hooks.slack.com/services/...' },
+    { key: 'webhookUrl',      label: 'Webhook URL',                       placeholder: 'https://hooks.slack.com/services/...' },
   ],
   whatsapp:      [
     { key: 'apiUrl',          label: 'API URL',                           placeholder: 'https://api.whatsapp.com/v1' },
-    { key: 'accessToken',     label: 'Access Token',      secret: true },
+    { key: 'accessToken',     label: 'Access Token' },
     { key: 'recipientPhone',  label: 'Teléfono destinatario',             placeholder: '+5491112345678' },
   ],
   webhook:       [
     { key: 'url',             label: 'URL de destino',                    placeholder: 'https://mi-app.com/webhook' },
-    { key: 'secret',          label: 'Secret HMAC',       secret: true },
+    { key: 'secret',          label: 'Secret HMAC' },
   ],
   gmail:         [
-    { key: 'accessToken',     label: 'Access Token OAuth', secret: true },
+    { key: 'accessToken',     label: 'Access Token OAuth' },
     { key: 'recipientEmail',  label: 'Email destinatario',                placeholder: 'usuario@ejemplo.com' },
   ],
   google_sheets: [
     { key: 'spreadsheetId',   label: 'Spreadsheet ID',                   placeholder: '1BxiMVs0XRA...' },
     { key: 'sheetName',       label: 'Nombre de hoja',                   placeholder: 'Hoja1' },
-    { key: 'accessToken',     label: 'Access Token OAuth', secret: true },
+    { key: 'accessToken',     label: 'Access Token OAuth' },
   ],
   notion:        [
-    { key: 'apiKey',          label: 'API Key',           secret: true,  placeholder: 'secret_...' },
+    { key: 'apiKey',          label: 'API Key',                           placeholder: 'secret_...' },
     { key: 'databaseId',      label: 'Database ID',                      placeholder: 'abc123...' },
   ],
 }
@@ -72,10 +78,17 @@ function ConnectorForm({ type, label, existing, onSave, onClose }: ConnectorForm
   const [name,     setName]     = useState(existing?.name ?? label)
   const [template, setTemplate] = useState(existing?.messageTemplate ?? '{{artifact.content}}')
   const [enabled,  setEnabled]  = useState(existing?.enabled ?? true)
+  // Los campos secretos nunca vienen precargados desde el backend (sólo
+  // `secretsSet` confirma si tienen valor) — arrancan en blanco siempre.
+  // Los no-secretos sí se precargan con lo que devolvió `/connectors`.
   const [config,   setConfig]   = useState<Record<string, string>>(
     () => {
       if (!existing) return {}
-      return Object.fromEntries(fields.map((f) => [f.key, existing.config[f.key] ?? '']))
+      return Object.fromEntries(
+        fields
+          .filter((f) => !isSecretField(type, f.key))
+          .map((f) => [f.key, existing.config[f.key] ?? '']),
+      )
     }
   )
   const [saving, setSaving] = useState(false)
@@ -85,20 +98,46 @@ function ConnectorForm({ type, label, existing, onSave, onClose }: ConnectorForm
     setConfig((c) => ({ ...c, [key]: value }))
   }
 
+  /**
+   * Al editar (PATCH), un campo dejado en blanco — secreto o no — significa
+   * "conservar el valor existente": se omite del payload en vez de mandar
+   * `''`, porque el backend rechaza con 400 un string vacío dentro de
+   * `config` en el PATCH (mismo criterio que `apiKey` en `agents.routes.ts`:
+   * ausente conserva, `null` borra, `''` es inválido). Al crear (POST) sí se
+   * mandan los campos no-secretos aunque estén vacíos — todavía no hay nada
+   * que conservar y el schema de creación no exige `.min(1)` por campo.
+   */
+  function buildConfigPayload(): Record<string, string> {
+    const payload: Record<string, string> = {}
+    for (const field of fields) {
+      const value = config[field.key] ?? ''
+      if (value.trim() !== '') {
+        payload[field.key] = value
+      } else if (!existing && !isSecretField(type, field.key)) {
+        payload[field.key] = value
+      }
+    }
+    return payload
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     setSaving(true)
     setError('')
     try {
       let res
+      const configPayload = buildConfigPayload()
       if (existing) {
-        res = await apiClient.patch(`/connectors/${existing.id}`, { name, config, messageTemplate: template, enabled })
+        res = await apiClient.patch(`/connectors/${existing.id}`, { name, config: configPayload, messageTemplate: template, enabled })
       } else {
-        res = await apiClient.post('/connectors', { type, name, config, messageTemplate: template, enabled })
+        res = await apiClient.post('/connectors', { type, name, config: configPayload, messageTemplate: template, enabled })
       }
       onSave(res.data)
-    } catch {
-      setError('Error al guardar. Verificá los campos.')
+    } catch (err: unknown) {
+      const message = (err as { response?: { status?: number } })?.response?.status === 409
+        ? 'La configuración guardada no se puede descifrar; borrá el conector y volvé a crearlo.'
+        : 'Error al guardar. Verificá los campos.'
+      setError(message)
     } finally {
       setSaving(false)
     }
@@ -125,19 +164,26 @@ function ConnectorForm({ type, label, existing, onSave, onClose }: ConnectorForm
             />
           </div>
 
-          {fields.map((field) => (
-            <div key={field.key}>
-              <label className={labelClass}>{field.label}</label>
-              <input
-                type={field.secret ? 'password' : 'text'}
-                value={config[field.key] ?? ''}
-                onChange={(e) => setField(field.key, e.target.value)}
-                placeholder={field.placeholder}
-                className={inputClass}
-                autoComplete="off"
-              />
-            </div>
-          ))}
+          {fields.map((field) => {
+            const secret = isSecretField(type, field.key)
+            const isSet  = secret && !!existing?.secretsSet.includes(field.key)
+            return (
+              <div key={field.key}>
+                <label className={labelClass}>
+                  {field.label}
+                  {isSet && <span className="ml-1.5 font-normal text-emerald-500">— configurado</span>}
+                </label>
+                <input
+                  type={secret ? 'password' : 'text'}
+                  value={config[field.key] ?? ''}
+                  onChange={(e) => setField(field.key, e.target.value)}
+                  placeholder={isSet ? 'Dejalo vacío para conservarlo' : field.placeholder}
+                  className={inputClass}
+                  autoComplete="off"
+                />
+              </div>
+            )
+          })}
 
           <div>
             <label className={labelClass}>
@@ -251,7 +297,12 @@ export function ConnectorsPage() {
                 >
                   <div className="min-w-0">
                     <p className="truncate text-xs font-medium text-slate-300">{inst.name}</p>
-                    <p className="text-[10px] text-slate-600">{inst.enabled ? 'Activo' : 'Desactivado'}</p>
+                    <p className="text-[10px] text-slate-600">
+                      {inst.enabled ? 'Activo' : 'Desactivado'}
+                      {!inst.configReadable && (
+                        <span className="ml-1.5 text-red-400">— configuración no legible</span>
+                      )}
+                    </p>
                   </div>
                   <div className="ml-2 flex shrink-0 gap-1">
                     <button

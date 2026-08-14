@@ -1,0 +1,110 @@
+# Backlog de NexusAgent
+
+El camino desde el estado actual hasta un producto que un tenant pueda contratar
+y usar solo. Cada ítem tiene un responsable dentro del squad y un criterio de
+terminado verificable.
+
+Usalo de dos formas: como orden de trabajo tuyo, y como fuente de los
+requerimientos que le pasás al flujo (`data.titulo` + `data.descripcion`).
+
+---
+
+## Fase 0 — Destrabar lo que ya está construido
+
+Trabajo chico sobre cosas que ya existen pero no se pueden usar. Es la fase con
+mejor relación entre esfuerzo y valor: sin esto, el producto no se puede demostrar.
+
+**Orden de trabajo real: 0.3 → 0.4 → 0.1 → 0.2** (no el orden numérico). 0.3 es
+el único ítem con migración de filas existentes, y 0.1 fabrica más filas en
+claro para migrar mientras espera — cuanto más tarda, más crece el costo. 0.1
+y 0.2 son UI aditiva sin migración, así que pueden esperar; entre ellos sí hay
+dependencia (0.2 sin 0.1 deja skills subidos que nadie puede enganchar a un
+agente). 0.3 y 0.4 tocan `execution.worker.ts` — conviene encadenarlos en la
+misma sesión de trabajo sobre el worker. Ver `docs/adr/0001`, `docs/adr/0002`
+y `docs/adr/0003`. 0.5 es independiente y de baja prioridad: no bloquea nada,
+se puede intercalar en cualquier momento.
+
+| # | Ítem | Rol | Listo cuando |
+|---|---|---|---|
+| 0.1 ✅ | **Hecho.** Selector múltiple de skills en el formulario de agente (D1). Checkboxes nativos con 6 estados (cargando, error con reintento, vacío, con/sin selección, búsqueda si hay >8 skills), poda automática de la selección si un skill se borra desde el panel de al lado, validación de `skillIds` contra la DB por tenant en `POST`/`PATCH /agents` (400 si algún id no existe o no es del tenant), badge `hasApiKey` en `AgentCard` | UI/UX → Dev → QA | Un agente creado desde el panel llega al worker con sus skills cargadas en el prompt — verificado end-to-end con un skill de contenido reconocible llegando al system prompt real |
+| 0.2 ✅ | **Hecho.** Subida de archivos `.md` para skills, con arrastre (D7). Aditivo al textarea existente; zona de arrastre con checkbox de estados (reposo/drag-over/leyendo/éxito/error), confirmación antes de pisar contenido ya tipeado, límite de 512 KB, guardia global contra navegar el browser al soltar fuera de la zona | UI/UX → Dev → QA | Se sube un `.md`, el nombre se completa solo (si estaba vacío) y el contenido queda byte a byte igual al archivo — verificado con saltos de línea finales y CRLF |
+| 0.3 ✅ | **Hecho.** Módulo de secretos de agente (D5). Contrato cerrado en `docs/adr/0003-el-secreto-del-modelo-en-columna-propia.md`: columna propia `AgentTemplate.apiKeyEncrypted` (no adentro de `modelConfig`); backfill idempotente aparte de `db push`; PATCH tri-estado (ausente conserva, `null` borra, `''` es 400); las respuestas de `/agents` nunca incluyen la clave, solo `hasApiKey`; conectores devuelven únicamente los campos no secretos declarados en `secret-fields.ts` (default-deny) más `secretsSet`; el `catch {}` de `connectors.routes.ts` se reemplaza por degradación por fila (`configReadable: false`) en GET y 409 en PATCH; el worker hace un pre-vuelo que resuelve y descifra todos los agentes de la secuencia antes de pasar a `running`, y si falla marca el run `failed` con causa legible sin gastar cuota del proveedor. Dos sesiones: **A** el secreto del modelo (schema, backfill, `secrets.ts`, worker, agents.routes, chat.routes), **B** conectores (`secret-fields.ts`, connectors.routes, ConnectorsPage). El fallback de `/external/chat` a `env.NVIDIA_API_KEY` cuando el agente no tiene clave propia **se mantiene sin tocar** — se revisita en 3.6/5.3, no es parte de 0.3 | Arquitecto → Dev → QA | Ninguna clave de modelo ni de conector en claro en la base, en logs de Prisma ni en ninguna respuesta de API; las existentes migradas; criterios verificables listados en el informe del architect |
+| 0.5 | `AgentTemplate.modelId` está duplicado dentro de `modelConfig.modelId` y pueden divergir | Arquitecto → Dev | Un solo lugar de verdad para el modelo del agente, con migración de las filas existentes |
+| 0.6 | Manejo de error consistente en el resto de `AgentsPage`: `fetchAgents` no tiene `try/catch` (un 500 deja "Cargando…" para siempre), el formulario "Nuevo skill" no tiene manejo de error en crear/borrar, el mensaje de éxito/error del formulario de agente pueden convivir si un error llega dentro de los 2s del mensaje de éxito, y un `.md` de ~500KB puede fallar el `POST /skills` (límite de Fastify) sin ningún mensaje visible. Incluye deuda de accesibilidad fina del dropzone de 0.2 (foco tras cerrar la fila de confirmación, `tabIndex` del input de archivo oculto) y el caso raro de un archivo llamado literalmente `.md`. Hallazgo de QA en 0.1 y 0.2 | UI/UX → Dev | Cualquier fallo de red en `AgentsPage` deja un mensaje visible y la interfaz operable, nunca un estado de carga colgado |
+| 0.4 ✅ | **Hecho.** Reintento con espera creciente ante fallo del proveedor (D6). Contrato cerrado en `docs/adr/0002-reintento-en-el-proveedor-no-en-el-job.md` (números) y `docs/adr/0004-la-fase-del-run-es-el-lease.md`: reintento dentro de `NvidiaProvider.complete()` vía `ProviderError` tipado (`kind`/`retryable`/`statusCode`), 4 intentos con backoff 2s/4s/8s ±30% jitter, `Retry-After` manda topeado a 30s, timeout de 90s por intento sin cambio, presupuesto total 240s en el worker y 110s en `/external/chat`; 400/401 fallan rápido sin reintento. Hallazgo del architect que amplía el alcance real: sin lease, BullMQ ya re-ejecutaba runs huérfanos desde el paso 0 por su detección de stall — se cierra con escrituras condicionales sobre `phase` (reclamo, avance de paso y `failRun` todos `updateMany` con `where` que exige la fase esperada). Requiere columna nueva `WorkflowRun.updatedAt`. Barrido en `stale-runs.sweeper.ts`: al arrancar y cada 2 min, `running` sin avanzar hace 10 min → `failed`; `queued` sin tomar hace 30 min → `failed`; `awaiting_approval` excluido. Dos sesiones: **A** reintento en el proveedor (`provider.ts`, tipos, `chat.routes.ts`, `execution.worker.ts`), **B** lease y barrido (`schema.prisma`, `execution.worker.ts`, `stale-runs.sweeper.ts` nuevo, `main.ts`) | Arquitecto → Dev → QA | Cortando la red o matando el proceso del worker a mitad de un run, el run termina en `failed` con causa legible, nunca colgado en `running`, y nunca se re-ejecuta duplicando artefactos ni cuota del proveedor |
+
+## Fase 1 — Motor de ejecución a la altura del lienzo
+
+El lienzo va a dejar dibujar cosas que el motor hoy no sabe ejecutar. Esto va
+antes que el lienzo, no después.
+
+| # | Ítem | Rol | Listo cuando |
+|---|---|---|---|
+| 1.1 | Orden topológico en lugar del recorrido en profundidad (D2) | Arquitecto → Dev → QA | Un flujo A→B, A→C, B→D, C→D ejecuta cada nodo después de todos sus predecesores — hoy el DFS ya evita duplicar nodos, pero puede ejecutar D antes que C |
+| 1.2 | Acumulación de salidas por predecesor: cada nodo recibe lo de todos los que le apuntan (D3) | Arquitecto → Dev | D recibe las salidas de B y C, identificadas por agente de origen |
+| 1.3 | Detección de ciclos al guardar el flujo | Arquitecto → Dev → QA | Guardar A→B→A devuelve 400 con el ciclo señalado |
+| 1.4 | Ejecución de nodos conector (D4). Restricción heredada de 0.4/ADR 0004: el barrido de runs colgados asume que `updatedAt` se refresca en cada paso; un conector lento de más de 10 minutos con la fase todavía en `running` haría que el barrido mate un run sano en silencio — hay que refrescar `updatedAt` también durante la ejecución de un conector, no solo entre pasos de agente | Arquitecto → Dev | Un nodo Telegram al final de un flujo entrega el mensaje, y su fallo no borra los artefactos ya generados |
+| 1.5 | Validación de un flujo antes de ejecutarlo: nodos huérfanos, agentes borrados, agentes sin clave | Arquitecto → UI/UX → Dev | El panel muestra los problemas antes del disparo, no un error a mitad del run |
+| 1.6 | Clave de idempotencia en `POST /external/trigger` | Arquitecto → Dev | Dos disparos externos idénticos (mismo `Idempotency-Key`) no crean dos runs — hoy no hay protección contra el doble disparo del mismo flujo |
+| 1.7 | `failRun` no notifica el webhook del caller externo — `execution.worker.ts` llama a `notifyWebhook` cuando un run pasa a `awaiting_approval` pero no cuando pasa a `failed`, aunque `sendWebhookCallback` ya soporta esa fase. Hallazgo de QA en 0.4 | Arquitecto → Dev | Un flujo disparado por `POST /external/trigger` con `webhookUrl` que termina `failed` notifica igual que uno que termina bien, con la causa legible incluida |
+| 1.8 | `sendWebhookCallback` no chequea `res.ok` ni tiene timeout — un webhook que responde 500, o un endpoint caído, se descarta en silencio (o cuelga) sin dejar rastro en el run. Distinto de 1.7 (que es "no se intenta notificar"): acá se intenta y falla sin que nadie se entere. Hallazgo de QA en 0.4 | Arquitecto → Dev | Una entrega de webhook fallida queda registrada en el run (no silenciosa) y no puede colgar la ejecución |
+
+## Fase 2 — El lienzo
+
+La propuesta de valor del producto. `WorkflowNode` ya tiene `x`/`y` y
+`WorkflowEdge` ya tiene origen y destino: el modelo de datos no cambia.
+
+| # | Ítem | Rol | Listo cuando |
+|---|---|---|---|
+| 2.1 | Lienzo con nodos arrastrables que persisten su posición | UI/UX → Dev | Se mueve un nodo, se recarga la página y quedó donde estaba |
+| 2.2 | Conexión por flechas entre nodos, y borrado de una flecha | UI/UX → Dev | Se conectan dos agentes con el mouse y el flujo ejecuta en ese orden |
+| 2.3 | Nodos agente y nodos conector visualmente distintos, con el orquestador marcado | UI/UX → Dev | Se distinguen sin leer el texto y sin depender solo del color |
+| 2.4 | Alternativa por teclado para agregar y conectar nodos | UI/UX → Dev → QA | El flujo completo se arma sin usar el mouse |
+| 2.5 | Estado de ejecución sobre el lienzo en vivo | UI/UX → Dev | Durante un run se ve qué nodo corre, cuál terminó y cuál falló |
+
+## Fase 3 — Autoservicio del tenant
+
+Sin esto no hay negocio: hoy dar de alta un cliente es correr un script a mano.
+
+| # | Ítem | Rol | Listo cuando |
+|---|---|---|---|
+| 3.1 | Registro y alta de tenant: `tenantId`, usuario `owner`, primera API key (A3) | Arquitecto → UI/UX → Dev → QA | Alguien se registra desde cero y llega a su panel sin intervención manual |
+| 3.2 | Enrutamiento real en el frontend, reemplazando `useState<Page>` | Arquitecto → Dev | Las secciones tienen URL propia, el botón atrás funciona y una URL se puede compartir |
+| 3.3 | Separación entre panel de plataforma y panel de tenant (A4) | Arquitecto → UI/UX → Dev | Un `owner` de tenant no ve ni puede alcanzar nada de la plataforma |
+| 3.4 | Primer uso guiado: del tenant vacío al primer flujo ejecutado | UI/UX → Dev | Un usuario nuevo ejecuta su primer flujo sin leer documentación |
+| 3.5 | Gestión de API keys desde el panel: crear, nombrar, revocar, ver último uso | UI/UX → Dev → QA | La clave en crudo se muestra una sola vez y nunca vuelve a ser recuperable |
+| 3.6 | Límites por plan (`free`, `pro`, `enterprise`) sobre runs, agentes y flujos | Arquitecto → Dev → QA | Al llegar al límite se rechaza con mensaje claro, sin romper los runs en curso |
+| 3.7 | Autorización por rol dentro del tenant: `/agents` y `/connectors` hoy solo chequean `auth(app)` (token válido), sin mirar el rol. Un `member` puede reemplazar o borrar la clave de un agente o las credenciales de un conector, no solo un `owner`. Hallazgo de QA en 0.3, dos veces (Sesión A y B) | Arquitecto → Dev → QA | Un `member` sin permiso de escritura sobre secretos recibe 403, documentado qué rol puede qué |
+
+## Fase 4 — Muchos verticales, un solo núcleo
+
+El requerimiento de fondo: que InmueblePro sea un cliente, no el molde.
+
+| # | Ítem | Rol | Listo cuando |
+|---|---|---|---|
+| 4.1 | Contrato de contexto agnóstico y su validación por tenant (A5) | Arquitecto → Dev | Un vertical nuevo se integra sin tocar `packages/agent-core` ni el worker |
+| 4.2 | Campo `type` en `AgentSkill` (`base`, `rol`, `proyecto`) y filtrado en el panel | Arquitecto → UI/UX → Dev | Un skill de rol se reutiliza entre tenants sin arrastrar contexto ajeno |
+| 4.3 | Plantillas de flujo por vertical, clonables a un tenant nuevo | Arquitecto → UI/UX → Dev | Un tenant arranca con flujos que funcionan, no con un lienzo vacío |
+| 4.4 | Segundo vertical de verdad, distinto de inmobiliaria, como prueba del punto 4.1 | Arquitecto → Dev → QA | Queda integrado sin un solo cambio en el núcleo |
+
+## Fase 5 — Listo para producción
+
+| # | Ítem | Rol | Listo cuando |
+|---|---|---|---|
+| 5.1 | Tests de aislamiento entre tenants sobre todas las rutas (D8) | QA → Dev | Cada ruta tiene su caso "tenant A pide recurso de tenant B" y devuelve 404 |
+| 5.2 | Tests del motor de ejecución: orden, ramas, ciclos, fallos | QA → Dev | Las Fases 1 y 2 no se pueden romper sin que falle un test |
+| 5.3 | Límite de peticiones propio para las rutas que llaman al modelo | Arquitecto → Dev | Un tenant no puede agotar la cuota del proveedor para todos los demás |
+| 5.4 | El barrido de runs colgados (0.4) da un diagnóstico falso ("verificá que la API esté corriendo y Redis accesible") cuando la causa real es backlog de cola: con `concurrency: 5` y hasta ~182s por paso en el peor caso del reintento, una ráfaga de disparos dejaría corriendo el temporizador `queued` de los últimos ítems mientras siguen genuinamente en cola. Hallazgo de QA en 0.4 | Arquitecto → Dev | Un run matado por el barrido en fase `queued` distingue "nadie lo tomó" de "la cola estaba saturada" en su causa |
+| 5.5 | Registro de auditoría de ejecuciones y aprobaciones | Arquitecto → Dev | Se puede responder quién disparó qué y quién aprobó qué |
+| 5.8 | `pnpm build`/`tsc --noEmit` de `apps/api` falla de punta a punta desde antes de la Fase 0: falta `declare module 'fastify'` para el decorador `app.authenticate` (afecta todo módulo que usa `req.user`), dos versiones de `ioredis` conviviendo en el lockfile, y varios `as WorkflowDefinition`/`as WorkflowNode[]` sin pasar por `unknown` en `execution.worker.ts`. `tsx` no lo sufre así que nunca bloqueó el desarrollo, pero cada sesión de `dev` tiene que re-verificar que no es una regresión suya — señalado de forma independiente en las sesiones de 0.3, 0.4 y 0.1 | Dev | `pnpm build` en `apps/api` termina en 0 errores |
+| 5.6 | Observabilidad de runs: duración, tasa de error por agente, costo por tenant | UI/UX → Dev | Se detecta un agente que falla seguido sin leer registros a mano |
+| 5.7 | Versionado del ciphertext de secretos (`v1:iv:tag:data`) para poder rotar `FIELD_ENCRYPTION_KEY` sin recargar todas las claves a mano | Arquitecto → Dev | Rotar la clave de cifrado no exige que cada tenant vuelva a cargar sus API keys y credenciales de conector |
+
+---
+
+## Cómo elegir qué sigue
+
+Fases 0 y 1 son secuenciales y no negociables: la 0 destraba lo construido y la
+1 tiene que estar antes que el lienzo, o vas a dibujar ramas que se ejecutan mal.
+De la 2 en adelante hay margen. Si el objetivo próximo es **mostrar el producto**,
+seguí con la Fase 2. Si es **conseguir el primer cliente pago**, saltá a la 3.

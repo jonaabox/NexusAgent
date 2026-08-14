@@ -1,4 +1,4 @@
-import type { ConnectorInstance, ConnectorTestResult, WebhookCallbackPayload } from '../types'
+import type { ResolvedConnectorInstance, ConnectorTestResult, WebhookCallbackPayload } from '../types'
 
 // ── Template interpolation ────────────────────────────────────────────────────
 
@@ -11,8 +11,15 @@ export function interpolateTemplate(
 
 // ── Connector fire ────────────────────────────────────────────────────────────
 
+/**
+ * Ejecuta un conector ya resuelto (config completa descifrada — ver
+ * `ResolvedConnectorInstance`). Sin llamador real todavía: se conecta desde
+ * el worker en 1.4 (defecto D4). No le agregues lógica de ejecución nueva
+ * en esta sesión, sólo la firma de tipo quedó preparada para recibir el
+ * conector resuelto en vez de la fila cruda de la API.
+ */
 export async function fireConnector(
-  connector: ConnectorInstance,
+  connector: ResolvedConnectorInstance,
   vars: Record<string, string>,
 ): Promise<ConnectorTestResult> {
   const message = interpolateTemplate(connector.messageTemplate, vars)

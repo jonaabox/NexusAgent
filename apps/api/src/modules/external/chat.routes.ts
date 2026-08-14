@@ -9,8 +9,9 @@ import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { prisma } from '../../config/database'
 import { env } from '../../config/env'
-import { NvidiaProvider } from '@nexus/agent-core'
-import type { LLMMessage, LLMToolDefinition } from '@nexus/agent-core'
+import { createLLMProvider, ProviderError } from '@nexus/agent-core'
+import type { LLMMessage, LLMToolDefinition, ResolvedModelConfig } from '@nexus/agent-core'
+import { resolveAgentModelConfig, MissingSecretError, SecretDecryptionError } from '../../utils/secrets'
 
 const ToolCallSchema = z.object({
   id:   z.string(),
@@ -83,20 +84,76 @@ export async function chatRoutes(app: FastifyInstance) {
       orderBy: { createdAt: 'asc' },
     })
 
-    const agentCfg = defaultAgent?.modelConfig as any
-    const modelConfig = {
-      // modelId explícito del caller > modelo del agente del tenant > default (CHAT_MODEL_ID)
-      modelId: modelId ?? agentCfg?.modelId ?? env.CHAT_MODEL_ID,
-      apiKey:  agentCfg?.apiKey   || env.NVIDIA_API_KEY,
-      baseUrl: agentCfg?.baseUrl  ?? env.NVIDIA_BASE_URL,
+    // El fallback a env.NVIDIA_API_KEY cuando el agente no tiene clave propia
+    // se mantiene sin tocar en esta sesión (ADR 0003) — se revisita en 3.6/5.3.
+    let baseModelConfig: ResolvedModelConfig
+    try {
+      baseModelConfig = defaultAgent
+        ? resolveAgentModelConfig(defaultAgent, { fallbackApiKey: env.NVIDIA_API_KEY })
+        : {
+            modelId:     env.CHAT_MODEL_ID,
+            apiKey:      env.NVIDIA_API_KEY,
+            baseUrl:     env.NVIDIA_BASE_URL,
+            temperature: 0.4,
+            topP:        0.9,
+            maxTokens:   1024,
+          }
+    } catch (err) {
+      if (err instanceof MissingSecretError || err instanceof SecretDecryptionError) {
+        return reply.status(400).send({ error: err.message })
+      }
+      throw err
     }
 
-    const provider = new NvidiaProvider(modelConfig)
-    const response = await provider.complete(
-      llmMessages,
-      { temperature: 0.4, topP: 0.9, maxTokens: 1024 },
-      tools as LLMToolDefinition[] | undefined,
-    )
+    // modelId explícito del caller > modelo del agente del tenant > default
+    // (env.CHAT_MODEL_ID); baseUrl del agente > default (env.NVIDIA_BASE_URL).
+    // Recuperados acá explícitamente: `resolveAgentModelConfig` es genérico y
+    // no valida el shape de `modelConfig`, y una fila con shape viejo puede no
+    // tener `modelId`/`baseUrl` seteados. `||` en vez de `??`: un `modelConfig`
+    // legado puede tener `modelId`/`baseUrl` como string vacío, no sólo ausente.
+    const resolvedModelConfig: ResolvedModelConfig = {
+      ...baseModelConfig,
+      modelId: modelId || baseModelConfig.modelId || env.CHAT_MODEL_ID,
+      baseUrl: baseModelConfig.baseUrl || env.NVIDIA_BASE_URL,
+    }
+
+    // deadlineMs 110s: es una request HTTP sincrónica, no puede colgar tanto
+    // como el worker asincrónico (ver ADR 0002).
+    const provider = createLLMProvider(resolvedModelConfig, { deadlineMs: 110_000 })
+
+    let response
+    try {
+      response = await provider.complete(
+        llmMessages,
+        {
+          temperature: resolvedModelConfig.temperature,
+          topP:        resolvedModelConfig.topP,
+          maxTokens:   resolvedModelConfig.maxTokens,
+        },
+        tools as LLMToolDefinition[] | undefined,
+      )
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        // Esta ruta ya usa 401 para "API key de NexusAgent inválida" (ver
+        // `resolveTenant` más abajo) — un `ProviderError` de NVIDIA NIM nunca
+        // puede espejar el status HTTP upstream tal cual, o un 401/403 por
+        // clave de MODELO mal cargada se vuelve indistinguible de un 401 por
+        // clave de NEXUSAGENT inválida, y un integrador que rota credenciales
+        // o cierra sesión ante 401 toma la acción equivocada (QA H1). Único
+        // caso que sí tiene sentido propagar tal cual: 429 (rate_limit) — le
+        // dice al caller "esperá y reintentá vos también", con el mismo
+        // `Retry-After` que ya calculamos nosotros. Todo lo demás es un fallo
+        // del proveedor upstream: 502 (Bad Gateway), no el status de NIM.
+        if (err.kind === 'rate_limit') {
+          if (err.retryAfterMs !== undefined) {
+            reply.header('Retry-After', String(Math.ceil(err.retryAfterMs / 1000)))
+          }
+          return reply.status(429).send({ error: err.message })
+        }
+        return reply.status(502).send({ error: err.message })
+      }
+      throw err
+    }
 
     return reply.send({
       reply:       response.content,

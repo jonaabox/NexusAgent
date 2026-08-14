@@ -1,4 +1,5 @@
 import { Worker, type Job } from 'bullmq'
+import type { AgentTemplate as PrismaAgentTemplate } from '@prisma/client'
 import { redis } from '../../../config/redis'
 import { prisma } from '../../../config/database'
 import {
@@ -7,9 +8,14 @@ import {
   getWorkflowExecutionSequence,
   sendWebhookCallback,
   type WorkflowContext,
-  type AgentModelConfig,
+  type ResolvedModelConfig,
   type WorkflowDefinition,
 } from '@nexus/agent-core'
+import {
+  resolveAgentModelConfig,
+  MissingSecretError,
+  SecretDecryptionError,
+} from '../../../utils/secrets'
 
 export const EXECUTION_QUEUE = 'nexus-workflow-execution'
 
@@ -24,13 +30,13 @@ export const executionWorker = new Worker<ExecutionJob>(
   async (job: Job<ExecutionJob>) => {
     const { runId, tenantId, workflowId } = job.data
 
-    // 1. Load run + workflow from DB
-    const run = await prisma.workflowRun.findUniqueOrThrow({
-      where: { id: runId },
+    // 1. Load run + workflow from DB (siempre acotado por tenantId: invariante 1)
+    const run = await prisma.workflowRun.findFirstOrThrow({
+      where: { id: runId, tenantId },
       include: { artifacts: true },
     })
-    const wfRecord = await prisma.workflowDefinition.findUniqueOrThrow({
-      where: { id: workflowId },
+    const wfRecord = await prisma.workflowDefinition.findFirstOrThrow({
+      where: { id: workflowId, tenantId },
     })
 
     const wf = {
@@ -44,26 +50,66 @@ export const executionWorker = new Worker<ExecutionJob>(
     // 2. Get ordered agent sequence
     const agentIds = getWorkflowExecutionSequence(wf)
     if (agentIds.length === 0) {
-      await failRun(runId, 'Workflow has no agent sequence (no orchestrator set?)')
+      await failRun(runId, tenantId, 'Workflow has no agent sequence (no orchestrator set?)')
       return
     }
 
-    // 3. Mark as running
-    await prisma.workflowRun.update({ where: { id: runId }, data: { phase: 'running' } })
+    // 3. Pre-vuelo: resolver todos los agentes de la secuencia y descifrar sus
+    // claves de modelo ANTES de marcar el run "running" y gastar cuota del
+    // proveedor. Una sola query para toda la secuencia (D5/ADR 0003).
+    const agents = await prisma.agentTemplate.findMany({
+      where: { id: { in: agentIds }, tenantId },
+    })
+    const agentsById = new Map<string, PrismaAgentTemplate>(agents.map((a) => [a.id, a]))
 
-    // 4. Execute each agent in sequence
+    const resolvedConfigs = new Map<string, ResolvedModelConfig>()
+    for (const agentId of agentIds) {
+      const agent = agentsById.get(agentId)
+      if (!agent) {
+        await failRun(runId, tenantId, `El nodo apunta al agente ${agentId}, que no existe en este tenant`)
+        return
+      }
+      if (resolvedConfigs.has(agentId)) continue // el mismo agente puede aparecer en más de un nodo
+
+      try {
+        resolvedConfigs.set(agentId, resolveAgentModelConfig(agent))
+      } catch (err) {
+        if (err instanceof MissingSecretError) {
+          await failRun(
+            runId,
+            tenantId,
+            `El agente ${agent.name} (${agent.id}) no tiene clave de modelo configurada. Cargala en el panel de agentes.`,
+          )
+          return
+        }
+        if (err instanceof SecretDecryptionError) {
+          await failRun(
+            runId,
+            tenantId,
+            `No se pudo descifrar la clave del modelo del agente ${agent.name} (${agent.id}). Puede que FIELD_ENCRYPTION_KEY haya cambiado; volvé a cargar la clave.`,
+          )
+          return
+        }
+        throw err
+      }
+    }
+
+    // 4. Reclamar el run: la fase es el lease (ADR 0004). Si otro ejecutor ya lo
+    // tomó, ya lo barrió el sweeper, o ya terminó, count === 0 y salimos sin
+    // gastar cuota del proveedor ni duplicar artefactos.
+    const claim = await prisma.workflowRun.updateMany({
+      where: { id: runId, tenantId, phase: 'queued' },
+      data:  { phase: 'running' },
+    })
+    if (claim.count === 0) return
+
+    // 5. Execute each agent in sequence
     let previousContent = ''
 
     for (let step = 0; step < agentIds.length; step++) {
       const agentId = agentIds[step]
-
-      const agent = await prisma.agentTemplate.findFirst({
-        where: { id: agentId, tenantId },
-      })
-      if (!agent) {
-        await failRun(runId, `Agent ${agentId} not found in tenant ${tenantId}`)
-        return
-      }
+      const agent = agentsById.get(agentId)!
+      const modelConfig = resolvedConfigs.get(agentId)!
 
       // Load skills
       const skills = await prisma.agentSkill.findMany({
@@ -71,7 +117,6 @@ export const executionWorker = new Worker<ExecutionJob>(
       })
 
       // Build prompt with context + previous step output
-      const modelConfig = agent.modelConfig as AgentModelConfig
       const systemPrompt = buildSystemPrompt(
         agent.systemPrompt,
         skills,
@@ -84,14 +129,27 @@ export const executionWorker = new Worker<ExecutionJob>(
         },
       )
 
-      // Call LLM
-      const provider = createLLMProvider(modelConfig)
-      const response = await provider.complete([
-        { role: 'system', content: systemPrompt },
-        { role: 'user',   content: previousContent
-          ? `Continuando el flujo (paso ${step + 1}). El paso anterior produjo:\n\n${previousContent}\n\nAhora completá tu tarea.`
-          : 'Procesá el contexto provisto y completá tu tarea.' },
-      ])
+      // Call LLM. deadlineMs 240s: un run asincrónico tolera más tiempo que
+      // una request HTTP sincrónica (ver ADR 0002).
+      const provider = createLLMProvider(modelConfig, { deadlineMs: 240_000 })
+      const response = await provider.complete(
+        [
+          { role: 'system', content: systemPrompt },
+          { role: 'user',   content: previousContent
+            ? `Continuando el flujo (paso ${step + 1}). El paso anterior produjo:\n\n${previousContent}\n\nAhora completá tu tarea.`
+            : 'Procesá el contexto provisto y completá tu tarea.' },
+        ],
+        // Sin esto, los mensajes de causa de `ProviderError` que sugieren
+        // "bajá maxTokens en la configuración del agente" ante un timeout o
+        // un bad_request eran falsos: el provider caía a sus defaults
+        // hardcodeados y nunca veía el `maxTokens`/`temperature`/`topP` que
+        // el agente tiene configurado (QA H4).
+        {
+          maxTokens:   modelConfig.maxTokens,
+          temperature: modelConfig.temperature,
+          topP:        modelConfig.topP,
+        },
+      )
 
       // Save artifact
       const artifact = await prisma.agentArtifact.create({
@@ -108,11 +166,14 @@ export const executionWorker = new Worker<ExecutionJob>(
 
       previousContent = response.content
 
-      // Update run step
-      await prisma.workflowRun.update({
-        where: { id: runId },
+      // Avanzar el paso: condicional al lease. Si el barrido de runs colgados
+      // ganó de mano (count === 0), salimos sin ejecutar más pasos ni volver a
+      // llamar al proveedor — el run ya quedó `failed`.
+      const advance = await prisma.workflowRun.updateMany({
+        where: { id: runId, phase: 'running' },
         data:  { currentStep: step + 1 },
       })
+      if (advance.count === 0) return
 
       // Check if this agent requires HITL approval
       // (Future: configurable per agent. For now: if it's the last step, mark awaiting approval)
@@ -124,19 +185,25 @@ export const executionWorker = new Worker<ExecutionJob>(
             where: { runId },
             data:  { approved: true, approvedBy: 'test-chat', approvedAt: new Date() },
           })
-          await prisma.workflowRun.update({
-            where: { id: runId },
+          // Condicional al lease (QA H4): consistente con el reclamo y el avance
+          // de paso — si el barrido ya ganó de mano, no pisamos su `failed`.
+          await prisma.workflowRun.updateMany({
+            where: { id: runId, phase: 'running' },
             data:  { phase: 'complete', completedAt: new Date() },
           })
           return
         }
 
-        await prisma.workflowRun.update({
-          where: { id: runId },
+        // Condicional al lease (QA H4), mismo patrón que el reclamo y el avance
+        // de paso. Solo notificamos el webhook si la transición realmente
+        // ocurrió: si el barrido ya marcó `failed` este run, no tiene sentido
+        // avisar "awaiting_approval" sobre un run que ya no lo está.
+        const toApproval = await prisma.workflowRun.updateMany({
+          where: { id: runId, phase: 'running' },
           data:  { phase: 'awaiting_approval' },
         })
         // Notify via webhook that HITL is needed (partial completion)
-        if (run.webhookUrl) {
+        if (toApproval.count > 0 && run.webhookUrl) {
           await notifyWebhook(run, 'awaiting_approval')
         }
         return  // Worker exits here; HITL route will complete the run
@@ -146,15 +213,20 @@ export const executionWorker = new Worker<ExecutionJob>(
   { connection: redis, concurrency: 5 },
 )
 
-executionWorker.on('failed', async (job, err) => {
-  if (job) await failRun(job.data.runId, err.message)
+executionWorker.on('failed', (job, err) => {
+  if (job) failRun(job.data.runId, job.data.tenantId, err.message).catch(console.error)
 })
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-async function failRun(runId: string, error: string) {
-  await prisma.workflowRun.update({
-    where: { id: runId },
+async function failRun(runId: string, tenantId: string, error: string) {
+  // Condicional al lease (ADR 0004) y acotado por tenantId (invariante 1, QA
+  // H2): si el run ya salió de queued/running (por ejemplo el sweeper ya lo
+  // marcó failed, o ya llegó a awaiting_approval/complete), no lo pisamos; y
+  // un `runId` que no pertenece a este tenant nunca se toca, aunque hoy el
+  // único productor de jobs siempre encola el par runId/tenantId consistente.
+  await prisma.workflowRun.updateMany({
+    where: { id: runId, tenantId, phase: { in: ['queued', 'running'] } },
     data:  { phase: 'failed', error, completedAt: new Date() },
   })
 }

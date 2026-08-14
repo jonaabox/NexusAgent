@@ -57,18 +57,19 @@ model User {
 // ── Agent management ──────────────────────────────────────────────────────────
 
 model AgentTemplate {
-  id           String   @id @default(cuid())
-  tenantId     String
-  name         String
-  roleName     String
-  systemPrompt String
-  modelId      String   @default("meta/llama-3.3-70b-instruct")
-  modelConfig  Json     // { temperature, topP, maxTokens, baseUrl, apiKey (encrypted) }
-  skillIds     String[]
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  id              String   @id @default(cuid())
+  tenantId        String
+  name            String
+  roleName        String
+  systemPrompt    String
+  modelId         String   @default("meta/llama-3.3-70b-instruct")
+  modelConfig     Json     // { modelId, baseUrl, temperature, topP, maxTokens } — NUNCA apiKey (ver ADR 0003)
+  apiKeyEncrypted String?  // AES-256-GCM, ciphertext only — nunca en claro, nunca en modelConfig
+  skillIds        String[]
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
 
-  tenant       Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant          Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 }
 
 model AgentSkill {
@@ -114,6 +115,7 @@ model WorkflowRun {
   currentStep   Int       @default(0)
   error         String?
   createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt @default(now())
   completedAt   DateTime?
 
   tenant        Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)

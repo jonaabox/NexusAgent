@@ -30,3 +30,6 @@ Thumbs.db
 # IDE
 .vscode/settings.json
 .idea/
+
+# Claude Code — permisos y estado local, no compartido
+.claude/settings.local.json
