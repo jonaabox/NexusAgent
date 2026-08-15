@@ -16,25 +16,8 @@ import {
 import { v4 as uuid } from 'uuid'
 import { useWorkflowStore } from '../store/useWorkflowStore'
 import { useAgentStore }    from '../store/useAgentStore'
+import { getWorkflowExecutionOrder } from '@nexus/agent-core'
 import type { WorkflowDefinition, WorkflowNode, WorkflowEdge } from '@nexus/agent-core'
-
-// DFS from orchestratorNodeId — returns agentIds in execution order
-// (mirrors agent-core's getWorkflowExecutionSequence but runs in the browser)
-function getExecutionSequence(wf: WorkflowDefinition): string[] {
-  if (!wf.orchestratorNodeId || wf.nodes.length === 0) return []
-  const visited  = new Set<string>()
-  const agentIds: string[] = []
-  function dfs(nodeId: string) {
-    if (visited.has(nodeId)) return
-    visited.add(nodeId)
-    const node = wf.nodes.find((n) => n.id === nodeId)
-    if (!node) return
-    if (node.nodeType === 'agent' && node.agentId) agentIds.push(node.agentId)
-    wf.edges.filter((e) => e.sourceNodeId === nodeId).forEach((e) => dfs(e.targetNodeId))
-  }
-  dfs(wf.orchestratorNodeId)
-  return agentIds
-}
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -47,18 +30,37 @@ interface SequenceItem {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-function buildSequence(wf: WorkflowDefinition, agentMap: Map<string, { name: string; roleName: string }>): SequenceItem[] {
-  const agentIds = getExecutionSequence(wf)
-  return agentIds.map((agentId: string) => {
-    const node  = wf.nodes.find((n) => n.agentId === agentId)
-    const agent = agentMap.get(agentId)
-    return {
-      nodeId:    node?.id ?? uuid(),
-      agentId,
-      agentName: agent?.name     ?? agentId,
-      agentRole: agent?.roleName ?? '',
-    }
-  })
+interface BuiltSequence {
+  items:    SequenceItem[]
+  hasCycle: boolean
+}
+
+/**
+ * Deriva la secuencia de agentes a mostrar en el editor a partir del orden
+ * topológico real (ADR 0005). Si el flujo tiene un ciclo alcanzable desde el
+ * orquestador, no se arma ninguna secuencia parcial: `hasCycle: true` es la
+ * única señal, y el editor bloquea la edición y el guardado (ver 1.1 en
+ * `docs/BACKLOG.md`) — reparar el ciclo es alcance de 1.3/2.2.
+ */
+function buildSequence(wf: WorkflowDefinition, agentMap: Map<string, { name: string; roleName: string }>): BuiltSequence {
+  const result = getWorkflowExecutionOrder(wf)
+  if (!result.ok) return { items: [], hasCycle: true }
+
+  const nodesById = new Map(wf.nodes.map((n) => [n.id, n]))
+  const items = result.order
+    .map((nodeId) => nodesById.get(nodeId))
+    .filter((n): n is WorkflowNode => !!n && n.nodeType === 'agent' && !!n.agentId)
+    .map((node) => {
+      const agent = agentMap.get(node.agentId!)
+      return {
+        nodeId:    node.id,
+        agentId:   node.agentId!,
+        agentName: agent?.name     ?? node.agentId!,
+        agentRole: agent?.roleName ?? '',
+      }
+    })
+
+  return { items, hasCycle: false }
 }
 
 // ── Sortable node card ─────────────────────────────────────────────────────────
@@ -230,9 +232,13 @@ function WorkflowEditor({ workflow, onBack }: { workflow: WorkflowDefinition; on
 
   const agentMap = new Map(agents.map((a) => [a.id, { name: a.name, roleName: a.roleName }]))
 
-  const [sequence, setSequence] = useState<SequenceItem[]>(() => buildSequence(workflow, agentMap))
+  const [built] = useState<BuiltSequence>(() => buildSequence(workflow, agentMap))
+  const hasCycle = built.hasCycle
+
+  const [sequence, setSequence] = useState<SequenceItem[]>(built.items)
   const [saving,   setSaving]   = useState(false)
   const [saved,    setSaved]    = useState(false)
+  const [saveError, setSaveError] = useState('')
 
   useEffect(() => { fetchAgents() }, [])
 
@@ -251,6 +257,7 @@ function WorkflowEditor({ workflow, onBack }: { workflow: WorkflowDefinition; on
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }))
 
   function handleDragEnd(event: DragEndEvent) {
+    if (hasCycle) return
     const { active, over } = event
     if (over && active.id !== over.id) {
       setSequence((s) => {
@@ -262,6 +269,7 @@ function WorkflowEditor({ workflow, onBack }: { workflow: WorkflowDefinition; on
   }
 
   function addAgent(agentId: string) {
+    if (hasCycle) return
     const agent = agents.find((a) => a.id === agentId)
     if (!agent) return
     setSequence((s) => [...s, {
@@ -273,12 +281,18 @@ function WorkflowEditor({ workflow, onBack }: { workflow: WorkflowDefinition; on
   }
 
   function removeNode(nodeId: string) {
+    if (hasCycle) return
     setSequence((s) => s.filter((n) => n.nodeId !== nodeId))
   }
 
   async function save() {
-    if (sequence.length === 0) return
+    // Defensa en profundidad: la UI ya oculta el editor y el botón de
+    // guardar cuando hay un ciclo, pero nunca dejamos que este flujo llegue
+    // a `updateWorkflow` con una secuencia vacía por un ciclo — eso borraría
+    // el grafo completo del flujo al guardar.
+    if (hasCycle || sequence.length === 0) return
     setSaving(true)
+    setSaveError('')
 
     const nodes: WorkflowNode[] = sequence.map((item, i) => ({
       id:       item.nodeId,
@@ -294,18 +308,61 @@ function WorkflowEditor({ workflow, onBack }: { workflow: WorkflowDefinition; on
       targetNodeId: sequence[i + 1].nodeId,
     }))
 
-    await updateWorkflow(workflow.id, {
-      nodes,
-      edges,
-      orchestratorNodeId: sequence[0]?.nodeId ?? null,
-    })
-
-    setSaving(false)
-    setSaved(true)
-    setTimeout(() => setSaved(false), 2000)
+    try {
+      await updateWorkflow(workflow.id, {
+        nodes,
+        edges,
+        orchestratorNodeId: sequence[0]?.nodeId ?? null,
+      })
+      setSaved(true)
+      setTimeout(() => setSaved(false), 2000)
+    } catch (err: unknown) {
+      // El 400 de ciclo (ADR 0007) ya trae el mensaje armado por
+      // `describeCycle` en el backend — se muestra tal cual. Cualquier otro
+      // error (red caída, 500, etc.) usa un mensaje genérico.
+      const response = (err as { response?: { status?: number; data?: { error?: string; code?: string } } })?.response
+      if (response?.data?.code === 'workflow_cycle' && response.data.error) {
+        setSaveError(response.data.error)
+      } else if (!response) {
+        setSaveError('No pudimos conectar con el servidor. Revisá tu conexión y probá de nuevo.')
+      } else {
+        setSaveError('No se pudo guardar el flujo. Probá de nuevo en unos segundos.')
+      }
+    } finally {
+      setSaving(false)
+    }
   }
 
   const usedAgentIds = new Set(sequence.map((s) => s.agentId))
+
+  // Un flujo con un ciclo alcanzable desde el orquestador no se puede editar
+  // desde este armador de secuencia lineal: no hay una secuencia válida que
+  // mostrar, y guardar sobre eso borraría el grafo real. La reparación del
+  // ciclo es alcance de 1.3/2.2 (lienzo), no de este editor.
+  if (hasCycle) {
+    return (
+      <div className="flex h-full flex-col">
+        <header className="flex shrink-0 items-center gap-3 border-b border-surface-border bg-surface-card px-4 py-2.5">
+          <button onClick={onBack} className="text-xs text-slate-500 hover:text-slate-300 transition-colors">
+            ← Flujos
+          </button>
+          <span className="text-slate-700">/</span>
+          <span className="text-sm font-semibold text-white">{workflow.name}</span>
+          <span className="ml-auto font-mono text-[10px] text-slate-600">ID: {workflow.id}</span>
+        </header>
+        <div className="flex flex-1 items-center justify-center p-8">
+          <div className="max-w-md rounded-xl border border-amber-500/30 bg-amber-500/10 p-5 text-center">
+            <p className="text-sm font-medium text-amber-400">
+              Este flujo tiene un ciclo y no se puede ejecutar ni editar desde acá.
+            </p>
+            <p className="mt-2 text-xs text-slate-500">
+              Corregí las conexiones del flujo antes de volver a intentarlo.
+            </p>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="flex h-full flex-col">
@@ -325,6 +382,12 @@ function WorkflowEditor({ workflow, onBack }: { workflow: WorkflowDefinition; on
           {saving ? 'Guardando…' : saved ? '✓ Guardado' : 'Guardar flujo'}
         </button>
       </header>
+
+      {saveError && (
+        <div className="shrink-0 border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-xs text-red-400">
+          {saveError}
+        </div>
+      )}
 
       <div className="flex flex-1 overflow-hidden">
         {/* Left panel: available agents */}

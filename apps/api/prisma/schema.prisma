@@ -126,6 +126,7 @@ model WorkflowRun {
 model AgentArtifact {
   id           String    @id @default(cuid())
   runId        String
+  nodeId       String?   // id del WorkflowNode que lo produjo (ADR 0006) — nullable, sin backfill de filas anteriores a 1.2
   agentId      String
   agentName    String
   agentRole    String

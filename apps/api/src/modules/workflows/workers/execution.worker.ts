@@ -5,11 +5,14 @@ import { prisma } from '../../../config/database'
 import {
   createLLMProvider,
   buildSystemPrompt,
-  getWorkflowExecutionSequence,
+  getWorkflowExecutionOrder,
+  describeCycle,
+  buildStepUserMessage,
   sendWebhookCallback,
   type WorkflowContext,
   type ResolvedModelConfig,
   type WorkflowDefinition,
+  type PredecessorOutput,
 } from '@nexus/agent-core'
 import {
   resolveAgentModelConfig,
@@ -30,10 +33,14 @@ export const executionWorker = new Worker<ExecutionJob>(
   async (job: Job<ExecutionJob>) => {
     const { runId, tenantId, workflowId } = job.data
 
-    // 1. Load run + workflow from DB (siempre acotado por tenantId: invariante 1)
+    // 1. Load run + workflow from DB (siempre acotado por tenantId: invariante 1).
+    // Sin `include: { artifacts: true }`: la acumulación de contexto entre
+    // pasos es 100% en memoria durante el run (ADR 0006) y el lease de 0.4
+    // garantiza que un run nunca se reanuda — un re-disparo crea un run
+    // nuevo con artefactos vacíos, así que no hace falta leer artefactos
+    // persistidos para nada.
     const run = await prisma.workflowRun.findFirstOrThrow({
       where: { id: runId, tenantId },
-      include: { artifacts: true },
     })
     const wfRecord = await prisma.workflowDefinition.findFirstOrThrow({
       where: { id: workflowId, tenantId },
@@ -47,8 +54,24 @@ export const executionWorker = new Worker<ExecutionJob>(
 
     const context = run.context as WorkflowContext
 
-    // 2. Get ordered agent sequence
-    const agentIds = getWorkflowExecutionSequence(wf)
+    // 2. Orden topológico sobre el subgrafo alcanzable (ADR 0005). Se calcula
+    // ANTES del pre-vuelo de agentes (0.3) y ANTES del reclamo del lease
+    // (0.4): un ciclo no gasta cuota del proveedor ni toca el lease.
+    const orderResult = getWorkflowExecutionOrder(wf)
+    if (!orderResult.ok) {
+      await failRun(runId, tenantId, describeCycle(orderResult.blockedNodeIds))
+      return
+    }
+
+    // El resultado son ids de NODO; derivamos los pasos de agente filtrando
+    // los nodos `connector` (D4 — el worker todavía no los ejecuta) sin
+    // alterar el orden que ya viene topológicamente resuelto.
+    const nodesById  = new Map(wf.nodes.map((n) => [n.id, n]))
+    const agentSteps = orderResult.order
+      .map((id) => nodesById.get(id)!)
+      .filter((n) => n.nodeType === 'agent' && n.agentId)
+    const agentIds = agentSteps.map((n) => n.agentId!)
+
     if (agentIds.length === 0) {
       await failRun(runId, tenantId, 'Workflow has no agent sequence (no orchestrator set?)')
       return
@@ -94,6 +117,28 @@ export const executionWorker = new Worker<ExecutionJob>(
       }
     }
 
+    // Labels por nodo, precalculados en una sola pasada ANTES del loop (ADR
+    // 0006): si dos nodos usan el mismo agente, sus artefactos comparten
+    // `agentName`/`agentRole` y el bloque `### Salida de X` de cada uno
+    // colisionaría en el prompt del sucesor — se resuelve con un sufijo
+    // `· paso N` sobre TODOS los nodos que comparten el label base, no sólo
+    // el segundo, para que nunca queden dos labels idénticos en el mismo run.
+    const baseLabelCounts = new Map<string, number>()
+    for (const node of agentSteps) {
+      const agent = agentsById.get(node.agentId!)!
+      const baseLabel = `${agent.name} (${agent.roleName})`
+      baseLabelCounts.set(baseLabel, (baseLabelCounts.get(baseLabel) ?? 0) + 1)
+    }
+    const labelByNodeId = new Map<string, string>()
+    agentSteps.forEach((node, idx) => {
+      const agent = agentsById.get(node.agentId!)!
+      const baseLabel = `${agent.name} (${agent.roleName})`
+      labelByNodeId.set(
+        node.id,
+        (baseLabelCounts.get(baseLabel) ?? 0) > 1 ? `${baseLabel} · paso ${idx + 1}` : baseLabel,
+      )
+    })
+
     // 4. Reclamar el run: la fase es el lease (ADR 0004). Si otro ejecutor ya lo
     // tomó, ya lo barrió el sweeper, o ya terminó, count === 0 y salimos sin
     // gastar cuota del proveedor ni duplicar artefactos.
@@ -103,11 +148,14 @@ export const executionWorker = new Worker<ExecutionJob>(
     })
     if (claim.count === 0) return
 
-    // 5. Execute each agent in sequence
-    let previousContent = ''
+    // 5. Execute each agent in sequence. Las salidas se acumulan en memoria
+    // por nodo (ADR 0006) — nunca se releen de la base, no hay reanudación
+    // de runs (ADR 0004).
+    const outputsByNodeId = new Map<string, PredecessorOutput>()
 
-    for (let step = 0; step < agentIds.length; step++) {
-      const agentId = agentIds[step]
+    for (let step = 0; step < agentSteps.length; step++) {
+      const node = agentSteps[step]
+      const agentId = node.agentId!
       const agent = agentsById.get(agentId)!
       const modelConfig = resolvedConfigs.get(agentId)!
 
@@ -116,18 +164,36 @@ export const executionWorker = new Worker<ExecutionJob>(
         where: { id: { in: agent.skillIds }, tenantId },
       })
 
-      // Build prompt with context + previous step output
+      // Build prompt with context. `previousOutput` se elimina (ADR 0006): el
+      // mensaje `user` de abajo es el único canal para las salidas de
+      // predecesores, sin duplicar contenido escapado en JSON.
       const systemPrompt = buildSystemPrompt(
         agent.systemPrompt,
         skills,
         {
           ...context.data,
-          triggerType:    context.triggerType,
-          entityType:     context.entityType,
-          entityId:       context.entityId,
-          previousOutput: previousContent || undefined,
+          triggerType: context.triggerType,
+          entityType:  context.entityType,
+          entityId:    context.entityId,
         },
       )
+
+      // Predecesores directos de este nodo (ADR 0006), ya en el orden en que
+      // corrieron. Un predecesor que no es un nodo de agente (hoy: un
+      // `connector`, que este worker todavía no ejecuta — D4/1.4) no está en
+      // `outputsByNodeId`: entra al mensaje como `content: null` y se omite.
+      const predecessorIds = orderResult.predecessorsByNodeId[node.id] ?? []
+      const predecessors: PredecessorOutput[] = predecessorIds.map((predId) => {
+        const output = outputsByNodeId.get(predId)
+        if (output) return output
+        return {
+          nodeId:  predId,
+          label:   labelByNodeId.get(predId) ?? predId,
+          content: null,
+          reason:  'no_text_output',
+        }
+      })
+      const userMessage = buildStepUserMessage(predecessors, step)
 
       // Call LLM. deadlineMs 240s: un run asincrónico tolera más tiempo que
       // una request HTTP sincrónica (ver ADR 0002).
@@ -135,9 +201,7 @@ export const executionWorker = new Worker<ExecutionJob>(
       const response = await provider.complete(
         [
           { role: 'system', content: systemPrompt },
-          { role: 'user',   content: previousContent
-            ? `Continuando el flujo (paso ${step + 1}). El paso anterior produjo:\n\n${previousContent}\n\nAhora completá tu tarea.`
-            : 'Procesá el contexto provisto y completá tu tarea.' },
+          { role: 'user',   content: userMessage },
         ],
         // Sin esto, los mensajes de causa de `ProviderError` que sugieren
         // "bajá maxTokens en la configuración del agente" ante un timeout o
@@ -155,6 +219,7 @@ export const executionWorker = new Worker<ExecutionJob>(
       const artifact = await prisma.agentArtifact.create({
         data: {
           runId,
+          nodeId:    node.id,
           agentId:   agent.id,
           agentName: agent.name,
           agentRole: agent.roleName,
@@ -164,7 +229,12 @@ export const executionWorker = new Worker<ExecutionJob>(
         },
       })
 
-      previousContent = response.content
+      outputsByNodeId.set(node.id, {
+        nodeId:  node.id,
+        label:   labelByNodeId.get(node.id)!,
+        agentId: agent.id,
+        content: response.content,
+      })
 
       // Avanzar el paso: condicional al lease. Si el barrido de runs colgados
       // ganó de mano (count === 0), salimos sin ejecutar más pasos ni volver a
@@ -247,6 +317,7 @@ async function notifyWebhook(
     externalType: run.externalType ?? undefined,
     artifacts:    artifacts.map((a) => ({
       step:      a.step,
+      nodeId:    a.nodeId ?? undefined,
       agentName: a.agentName,
       agentRole: a.agentRole,
       content:   a.content,

@@ -1,0 +1,53 @@
+// ── Mensaje `user` de un paso: acumulación de salidas por predecesor directo ──
+//
+// Ver ADR 0006. El mensaje `user` de cada paso es el único canal por el que
+// un nodo recibe lo que produjeron sus predecesores directos en el grafo
+// (D3) — el system prompt ya no lleva `previousOutput`.
+
+/**
+ * Salida de un predecesor directo, ya resuelta por el worker antes de armar
+ * el mensaje del paso siguiente. `content: null` cubre un predecesor que no
+ * produjo texto (hoy: un nodo `connector`, que el worker todavía no ejecuta
+ * — D4/1.4). `label` ya viene resuelto (con el sufijo `· paso N` si colisiona
+ * con el de otro nodo del mismo run) — este módulo no decide colisiones.
+ */
+export interface PredecessorOutput {
+  nodeId:   string
+  label:    string
+  agentId?: string
+  content:  string | null
+  reason?:  'no_text_output' | 'not_executed'
+}
+
+const NO_PREDECESSOR_CONTENT_MESSAGE = 'Procesá el contexto provisto y completá tu tarea.'
+
+/**
+ * Arma el mensaje `user` de un paso a partir de las salidas de sus
+ * predecesores directos, ya en el orden en que corrieron (el llamador es
+ * responsable de ese orden — ver `predecessorsByNodeId` de
+ * `getWorkflowExecutionOrder`). Los predecesores con `content: null` se
+ * omiten del mensaje sin dejar placeholder: no aportan información y un
+ * "este paso no produjo texto" por cada uno sería ruido en el prompt.
+ *
+ * `step` es el índice 0-based del paso que va a recibir este mensaje (mismo
+ * significado que la variable `step` del loop del worker) — se usa solo
+ * para el encabezado "paso N" cuando hay contenido que mostrar. Nota: el
+ * contrato original de 1.2 no lista `step` en la firma de esta función, pero
+ * el formato exacto que pide sí lo necesita (`paso ${step + 1}`); se agregó
+ * como segundo parámetro por ser la interpretación más conservadora — no
+ * había forma de derivar ese número a partir únicamente de `predecessors`.
+ * Ver informe de la sesión de 1.2 para más detalle.
+ */
+export function buildStepUserMessage(predecessors: PredecessorOutput[], step: number): string {
+  const withContent = predecessors.filter(
+    (p): p is PredecessorOutput & { content: string } => p.content !== null,
+  )
+
+  if (withContent.length === 0) return NO_PREDECESSOR_CONTENT_MESSAGE
+
+  const blocks = withContent
+    .map((p) => `### Salida de ${p.label}\n${p.content}`)
+    .join('\n\n')
+
+  return `Continuando el flujo (paso ${step + 1}). Entradas de este paso:\n\n${blocks}\n\nAhora completá tu tarea.`
+}

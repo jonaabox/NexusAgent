@@ -43,6 +43,7 @@ export async function runsRoutes(app: FastifyInstance) {
       error:       run.error,
       artifacts:   run.artifacts.map((a) => ({
         step:      a.step,
+        nodeId:    a.nodeId,
         agentName: a.agentName,
         agentRole: a.agentRole,
         content:   a.content,

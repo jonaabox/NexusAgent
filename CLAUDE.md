@@ -76,8 +76,6 @@ Están diagnosticados. No los redescubras: resolvelos si tu tarea los toca.
 
 | # | Defecto | Dónde |
 |---|---|---|
-| D2 | `getWorkflowExecutionSequence()` recorre en profundidad; con A→B, A→C, B→D, C→D puede ejecutar D antes que su predecesor C (el orden no es topológico, aunque no duplica nodos) | `packages/agent-core/src/types/index.ts` |
-| D3 | El worker encadena con un único `previousContent`: cada agente ve solo el paso anterior | `execution.worker.ts` |
 | D4 | Los nodos `nodeType: 'connector'` se pueden definir pero el worker solo ejecuta agentes | `execution.worker.ts` |
 | D8 | Cero tests, incluidos los caminos de aislamiento entre tenants | todo el repo |
 
