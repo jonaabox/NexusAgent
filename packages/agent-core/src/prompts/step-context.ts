@@ -21,6 +21,22 @@ export interface PredecessorOutput {
 
 const NO_PREDECESSOR_CONTENT_MESSAGE = 'Procesá el contexto provisto y completá tu tarea.'
 
+/** Filtra los predecesores que sí produjeron texto, en el mismo orden recibido. */
+function withContent(
+  predecessors: PredecessorOutput[],
+): Array<PredecessorOutput & { content: string }> {
+  return predecessors.filter(
+    (p): p is PredecessorOutput & { content: string } => p.content !== null,
+  )
+}
+
+/** Bloque `### Salida de <label>` — el único formato de encabezado por
+ * predecesor en todo el motor (1.2 y 1.4 comparten esta función en vez de
+ * cada una definir el suyo). */
+function formatPredecessorBlock(p: PredecessorOutput & { content: string }): string {
+  return `### Salida de ${p.label}\n${p.content}`
+}
+
 /**
  * Arma el mensaje `user` de un paso a partir de las salidas de sus
  * predecesores directos, ya en el orden en que corrieron (el llamador es
@@ -39,15 +55,34 @@ const NO_PREDECESSOR_CONTENT_MESSAGE = 'Procesá el contexto provisto y complet�
  * Ver informe de la sesión de 1.2 para más detalle.
  */
 export function buildStepUserMessage(predecessors: PredecessorOutput[], step: number): string {
-  const withContent = predecessors.filter(
-    (p): p is PredecessorOutput & { content: string } => p.content !== null,
-  )
+  const withText = withContent(predecessors)
 
-  if (withContent.length === 0) return NO_PREDECESSOR_CONTENT_MESSAGE
+  if (withText.length === 0) return NO_PREDECESSOR_CONTENT_MESSAGE
 
-  const blocks = withContent
-    .map((p) => `### Salida de ${p.label}\n${p.content}`)
-    .join('\n\n')
+  const blocks = withText.map(formatPredecessorBlock).join('\n\n')
 
   return `Continuando el flujo (paso ${step + 1}). Entradas de este paso:\n\n${blocks}\n\nAhora completá tu tarea.`
+}
+
+/**
+ * Renderiza las salidas de predecesores directos para `{{artifact.content}}`
+ * en la plantilla de un conector (ADR 0008, 1.4). A diferencia de
+ * `buildStepUserMessage` (siempre pensada para un prompt de LLM, con
+ * encabezado por bloque sin importar cuántos predecesores haya), acá la
+ * salida se sustituye tal cual dentro de un mensaje humano: con UN solo
+ * predecesor con texto, el contenido va verbatim, sin encabezado — anteponer
+ * "### Salida de X" a un mensaje de Telegram/Slack sería ruido de plomería
+ * interna, no información útil para el destinatario. Con VARIOS
+ * predecesores sí hace falta distinguirlos, así que ahí se usa el mismo
+ * formato de bloque que 1.2 (`formatPredecessorBlock`), no uno nuevo. Sin
+ * ningún predecesor con texto, devuelve cadena vacía — el llamador decide
+ * qué hacer con eso (ver `renderConnectorMessage` en `connectors/engine.ts`).
+ */
+export function renderPredecessorOutputs(predecessors: PredecessorOutput[]): string {
+  const withText = withContent(predecessors)
+
+  if (withText.length === 0) return ''
+  if (withText.length === 1) return withText[0].content
+
+  return withText.map(formatPredecessorBlock).join('\n\n')
 }

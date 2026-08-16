@@ -16,6 +16,9 @@ import {
 import { v4 as uuid } from 'uuid'
 import { useWorkflowStore } from '../store/useWorkflowStore'
 import { useAgentStore }    from '../store/useAgentStore'
+import { useWorkflowValidation } from '../hooks/useWorkflowValidation'
+import { WorkflowValidationPanel } from '../components/workflow/WorkflowValidationPanel'
+import type { Page } from '../components/layout/Sidebar'
 import { getWorkflowExecutionOrder } from '@nexus/agent-core'
 import type { WorkflowDefinition, WorkflowNode, WorkflowEdge } from '@nexus/agent-core'
 
@@ -87,7 +90,13 @@ function SortableNode({
   }
 
   return (
-    <div ref={setNodeRef} style={style} className="flex items-center gap-3">
+    <div
+      ref={setNodeRef}
+      id={`workflow-node-${item.nodeId}`}
+      tabIndex={-1}
+      style={style}
+      className="flex items-center gap-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60 rounded-xl"
+    >
       {/* Step connector */}
       {index > 0 && (
         <div className="absolute -top-3 left-6 h-3 w-px bg-surface-border" />
@@ -138,7 +147,7 @@ function SortableNode({
 
 // ── Workflow list page ─────────────────────────────────────────────────────────
 
-export function WorkflowsPage() {
+export function WorkflowsPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
   const { workflows, loading, fetchWorkflows, createWorkflow, deleteWorkflow } = useWorkflowStore()
   const [activeId, setActiveId] = useState<string | null>(null)
 
@@ -152,7 +161,7 @@ export function WorkflowsPage() {
   if (activeId) {
     const wf = workflows.find((w) => w.id === activeId)
     if (!wf) { setActiveId(null); return null }
-    return <WorkflowEditor workflow={wf} onBack={() => setActiveId(null)} />
+    return <WorkflowEditor workflow={wf} onBack={() => setActiveId(null)} onNavigate={onNavigate} />
   }
 
   return (
@@ -226,9 +235,18 @@ export function WorkflowsPage() {
 
 // ── Workflow editor ────────────────────────────────────────────────────────────
 
-function WorkflowEditor({ workflow, onBack }: { workflow: WorkflowDefinition; onBack: () => void }) {
+function WorkflowEditor({
+  workflow,
+  onBack,
+  onNavigate,
+}: {
+  workflow:   WorkflowDefinition
+  onBack:     () => void
+  onNavigate: (page: Page) => void
+}) {
   const { agents, fetchAgents } = useAgentStore()
   const { updateWorkflow }      = useWorkflowStore()
+  const validation = useWorkflowValidation(workflow.id)
 
   const agentMap = new Map(agents.map((a) => [a.id, { name: a.name, roleName: a.roleName }]))
 
@@ -239,6 +257,11 @@ function WorkflowEditor({ workflow, onBack }: { workflow: WorkflowDefinition; on
   const [saving,   setSaving]   = useState(false)
   const [saved,    setSaved]    = useState(false)
   const [saveError, setSaveError] = useState('')
+  // `true` desde cualquier edición local (agregar/quitar/reordenar) hasta que
+  // `save()` resuelve OK — mientras es `true`, el panel de validación se
+  // degrada a una nota neutra: los resultados de la última llamada describen
+  // lo persistido, no lo que se ve ahora en el editor.
+  const [isDirty, setIsDirty] = useState(false)
 
   useEffect(() => { fetchAgents() }, [])
 
@@ -265,6 +288,7 @@ function WorkflowEditor({ workflow, onBack }: { workflow: WorkflowDefinition; on
         const to   = s.findIndex((n) => n.nodeId === over.id   as string)
         return arrayMove(s, from, to)
       })
+      setIsDirty(true)
     }
   }
 
@@ -278,11 +302,27 @@ function WorkflowEditor({ workflow, onBack }: { workflow: WorkflowDefinition; on
       agentName: agent.name,
       agentRole: agent.roleName,
     }])
+    setIsDirty(true)
   }
 
   function removeNode(nodeId: string) {
     if (hasCycle) return
     setSequence((s) => s.filter((n) => n.nodeId !== nodeId))
+    setIsDirty(true)
+  }
+
+  /** Mueve foco real (no solo `scrollIntoView`) al nodo de la secuencia local
+   * — el navegador hace scroll-into-view solo al enfocar un elemento con
+   * `tabIndex={-1}` (patrón estándar de skip-link). */
+  function jumpToNode(nodeId: string) {
+    const el = document.getElementById(`workflow-node-${nodeId}`)
+    el?.focus()
+  }
+
+  /** Si el nodo referenciado por una issue ya no está en la secuencia local
+   * (se borró sin guardar), el panel no ofrece el botón "Ir al nodo". */
+  function nodeExists(nodeId: string): boolean {
+    return sequence.some((item) => item.nodeId === nodeId)
   }
 
   async function save() {
@@ -316,6 +356,8 @@ function WorkflowEditor({ workflow, onBack }: { workflow: WorkflowDefinition; on
       })
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)
+      setIsDirty(false)
+      validation.refetch()
     } catch (err: unknown) {
       // El 400 de ciclo (ADR 0007) ya trae el mensaje armado por
       // `describeCycle` en el backend — se muestra tal cual. Cualquier otro
@@ -364,6 +406,13 @@ function WorkflowEditor({ workflow, onBack }: { workflow: WorkflowDefinition; on
     )
   }
 
+  // El flujo persistido (última validación buena conocida) no tiene ningún
+  // agente/conector: es el mismo caso que ya cubre el placeholder de
+  // secuencia vacía de más abajo, así que el panel no se duplica para él
+  // mientras no haya ediciones locales sin guardar.
+  const isEmptyPersistedValidation =
+    validation.data?.issues.length === 1 && validation.data.issues[0].code === 'empty_workflow'
+
   return (
     <div className="flex h-full flex-col">
       {/* Header */}
@@ -382,6 +431,21 @@ function WorkflowEditor({ workflow, onBack }: { workflow: WorkflowDefinition; on
           {saving ? 'Guardando…' : saved ? '✓ Guardado' : 'Guardar flujo'}
         </button>
       </header>
+
+      {/* Panel de validación (item 1.5): no se monta para el caso "flujo vacío"
+          mientras no hay ediciones locales sin guardar — ya existe el
+          placeholder correcto para eso más abajo, no se duplica. Con
+          ediciones locales sin guardar, se muestra igual para dar la nota de
+          "guardá para volver a chequear" (isDirty tiene prioridad interna). */}
+      {(isDirty || !isEmptyPersistedValidation) && (
+        <WorkflowValidationPanel
+          validation={validation}
+          onNavigate={onNavigate}
+          onJumpToNode={jumpToNode}
+          isDirty={isDirty}
+          nodeExists={nodeExists}
+        />
+      )}
 
       {saveError && (
         <div className="shrink-0 border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-xs text-red-400">

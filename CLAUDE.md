@@ -76,7 +76,6 @@ Están diagnosticados. No los redescubras: resolvelos si tu tarea los toca.
 
 | # | Defecto | Dónde |
 |---|---|---|
-| D4 | Los nodos `nodeType: 'connector'` se pueden definir pero el worker solo ejecuta agentes | `execution.worker.ts` |
 | D8 | Cero tests, incluidos los caminos de aislamiento entre tenants | todo el repo |
 
 ## Restricciones

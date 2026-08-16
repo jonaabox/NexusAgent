@@ -1,7 +1,14 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
-import { getWorkflowExecutionOrder, describeCycle, type WorkflowNode, type WorkflowEdge } from '@nexus/agent-core'
+import {
+  getWorkflowExecutionOrder,
+  describeCycle,
+  type WorkflowDefinition,
+  type WorkflowNode,
+  type WorkflowEdge,
+} from '@nexus/agent-core'
 import { prisma } from '../../config/database'
+import { validateWorkflow } from './workflow-validation'
 
 const NodeSchema = z.object({
   id:           z.string(),
@@ -118,6 +125,41 @@ export async function workflowsRoutes(app: FastifyInstance) {
       data:  body.data,
     })
     return reply.send(updated)
+  })
+
+  // Consulta de sólo lectura (ADR 0009, item 1.5): recalcula de cero el
+  // catálogo de fallas que hoy sólo aplica el pre-vuelo del worker, ANTES de
+  // disparar. Nunca llama al proveedor de modelos ni dispara ningún
+  // conector, no persiste nada — advisoria, el pre-vuelo del worker sigue
+  // siendo la autoridad.
+  app.get('/workflows/:id/validation', auth(app), async (req, reply) => {
+    const { tenantId } = req.user as { tenantId: string }
+    const { id }       = req.params as { id: string }
+
+    const record = await prisma.workflowDefinition.findFirst({ where: { id, tenantId } })
+    if (!record) return reply.status(404).send({ error: 'Not found' })
+
+    const wf: WorkflowDefinition = {
+      id:                 record.id,
+      tenantId:           record.tenantId,
+      name:               record.name,
+      orchestratorNodeId: record.orchestratorNodeId,
+      nodes:              record.nodes as unknown as WorkflowDefinition['nodes'],
+      edges:              record.edges as unknown as WorkflowDefinition['edges'],
+      createdAt:          record.createdAt.toISOString(),
+      updatedAt:          record.updatedAt.toISOString(),
+    }
+
+    const result = await validateWorkflow(wf, tenantId)
+
+    return reply.send({
+      workflowId:     wf.id,
+      validatedAt:    new Date().toISOString(),
+      canTrigger:     result.canTrigger,
+      counts:         result.counts,
+      executionOrder: result.executionOrder,
+      issues:         result.issues,
+    })
   })
 
   app.delete('/workflows/:id', auth(app), async (req, reply) => {

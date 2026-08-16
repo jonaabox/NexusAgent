@@ -1,5 +1,5 @@
 import { Worker, type Job } from 'bullmq'
-import type { AgentTemplate as PrismaAgentTemplate } from '@prisma/client'
+import type { AgentTemplate as PrismaAgentTemplate, ConnectorInstance as PrismaConnectorInstance } from '@prisma/client'
 import { redis } from '../../../config/redis'
 import { prisma } from '../../../config/database'
 import {
@@ -7,17 +7,35 @@ import {
   buildSystemPrompt,
   getWorkflowExecutionOrder,
   describeCycle,
+  describeEmptySequence,
+  describeAgentNotFound,
+  describeAgentMissingApiKey,
+  describeAgentKeyUndecryptable,
+  describeConnectorNotFound,
+  describeConnectorDisabled,
+  describeConnectorTypeNotExecutable,
+  describeConnectorConfigUndecryptable,
   buildStepUserMessage,
+  renderPredecessorOutputs,
+  renderConnectorMessage,
+  fireConnector,
   sendWebhookCallback,
+  EXECUTABLE_CONNECTOR_TYPES,
+  PROVIDER_MESSAGE_MAX_LEN,
   type WorkflowContext,
   type ResolvedModelConfig,
+  type ResolvedConnectorInstance,
   type WorkflowDefinition,
+  type WorkflowNode,
+  type ConnectorType,
   type PredecessorOutput,
 } from '@nexus/agent-core'
 import {
   resolveAgentModelConfig,
+  resolveConnectorInstance,
   MissingSecretError,
   SecretDecryptionError,
+  ConnectorConfigDecryptionError,
 } from '../../../utils/secrets'
 
 export const EXECUTION_QUEUE = 'nexus-workflow-execution'
@@ -55,31 +73,39 @@ export const executionWorker = new Worker<ExecutionJob>(
     const context = run.context as WorkflowContext
 
     // 2. Orden topológico sobre el subgrafo alcanzable (ADR 0005). Se calcula
-    // ANTES del pre-vuelo de agentes (0.3) y ANTES del reclamo del lease
-    // (0.4): un ciclo no gasta cuota del proveedor ni toca el lease.
+    // ANTES del pre-vuelo de agentes/conectores (0.3/1.4) y ANTES del reclamo
+    // del lease (0.4): un ciclo no gasta cuota del proveedor ni un envío real
+    // ni toca el lease.
     const orderResult = getWorkflowExecutionOrder(wf)
     if (!orderResult.ok) {
       await failRun(runId, tenantId, describeCycle(orderResult.blockedNodeIds))
       return
     }
 
-    // El resultado son ids de NODO; derivamos los pasos de agente filtrando
-    // los nodos `connector` (D4 — el worker todavía no los ejecuta) sin
-    // alterar el orden que ya viene topológicamente resuelto.
-    const nodesById  = new Map(wf.nodes.map((n) => [n.id, n]))
-    const agentSteps = orderResult.order
+    // El resultado son ids de NODO. `steps` es la secuencia completa —
+    // agentes y conectores intercalados en su posición topológica real (D1 de
+    // 1.4, ADR 0008) — a diferencia de la versión anterior, que filtraba los
+    // nodos `connector` y los dejaba como no-op silencioso (D4).
+    const nodesById = new Map(wf.nodes.map((n) => [n.id, n]))
+    const steps: WorkflowNode[] = orderResult.order
       .map((id) => nodesById.get(id)!)
-      .filter((n) => n.nodeType === 'agent' && n.agentId)
-    const agentIds = agentSteps.map((n) => n.agentId!)
+      .filter((n) =>
+        (n.nodeType === 'agent' && !!n.agentId) ||
+        (n.nodeType === 'connector' && !!n.connectorId),
+      )
 
-    if (agentIds.length === 0) {
-      await failRun(runId, tenantId, 'Workflow has no agent sequence (no orchestrator set?)')
+    if (steps.length === 0) {
+      await failRun(runId, tenantId, describeEmptySequence())
       return
     }
 
-    // 3. Pre-vuelo: resolver todos los agentes de la secuencia y descifrar sus
-    // claves de modelo ANTES de marcar el run "running" y gastar cuota del
-    // proveedor. Una sola query para toda la secuencia (D5/ADR 0003).
+    const agentIds = steps.filter((n) => n.nodeType === 'agent').map((n) => n.agentId!)
+    const connectorIds = steps.filter((n) => n.nodeType === 'connector').map((n) => n.connectorId!)
+
+    // 3. Pre-vuelo de agentes: resolver todos los agentes de la secuencia y
+    // descifrar sus claves de modelo ANTES de marcar el run "running" y
+    // gastar cuota del proveedor. Una sola query para toda la secuencia
+    // (D5/ADR 0003).
     const agents = await prisma.agentTemplate.findMany({
       where: { id: { in: agentIds }, tenantId },
     })
@@ -89,7 +115,7 @@ export const executionWorker = new Worker<ExecutionJob>(
     for (const agentId of agentIds) {
       const agent = agentsById.get(agentId)
       if (!agent) {
-        await failRun(runId, tenantId, `El nodo apunta al agente ${agentId}, que no existe en este tenant`)
+        await failRun(runId, tenantId, describeAgentNotFound(agentId))
         return
       }
       if (resolvedConfigs.has(agentId)) continue // el mismo agente puede aparecer en más de un nodo
@@ -98,19 +124,52 @@ export const executionWorker = new Worker<ExecutionJob>(
         resolvedConfigs.set(agentId, resolveAgentModelConfig(agent))
       } catch (err) {
         if (err instanceof MissingSecretError) {
-          await failRun(
-            runId,
-            tenantId,
-            `El agente ${agent.name} (${agent.id}) no tiene clave de modelo configurada. Cargala en el panel de agentes.`,
-          )
+          await failRun(runId, tenantId, describeAgentMissingApiKey(agent.name, agent.id))
           return
         }
         if (err instanceof SecretDecryptionError) {
-          await failRun(
-            runId,
-            tenantId,
-            `No se pudo descifrar la clave del modelo del agente ${agent.name} (${agent.id}). Puede que FIELD_ENCRYPTION_KEY haya cambiado; volvé a cargar la clave.`,
-          )
+          await failRun(runId, tenantId, describeAgentKeyUndecryptable(agent.name, agent.id))
+          return
+        }
+        throw err
+      }
+    }
+
+    // 3b. Pre-vuelo de conectores (D2 de 1.4, mismo bloque que el de arriba,
+    // mismo patrón que 0.3): una sola query por tenant, nunca `findUnique`
+    // (invariante 1). Un conector borrado/de otro tenant, deshabilitado, con
+    // config ilegible, o de un tipo que este motor todavía no ejecuta, falla
+    // el run entero acá — sin gastar cuota del proveedor ni disparar nada.
+    const connectorRows = await prisma.connectorInstance.findMany({
+      where: { id: { in: connectorIds }, tenantId },
+    })
+    const connectorRowsById = new Map<string, PrismaConnectorInstance>(connectorRows.map((c) => [c.id, c]))
+
+    const resolvedConnectors = new Map<string, ResolvedConnectorInstance>()
+    for (const connectorId of connectorIds) {
+      if (resolvedConnectors.has(connectorId)) continue // el mismo conector puede aparecer en más de un nodo
+
+      const row = connectorRowsById.get(connectorId)
+      if (!row) {
+        await failRun(runId, tenantId, describeConnectorNotFound(connectorId))
+        return
+      }
+      if (!row.enabled) {
+        // NO se saltea en silencio: sería el mismo no-op silencioso (D4) que
+        // esta sesión viene a corregir, con otro disfraz.
+        await failRun(runId, tenantId, describeConnectorDisabled(row.name))
+        return
+      }
+      if (!EXECUTABLE_CONNECTOR_TYPES.has(row.type as ConnectorType)) {
+        await failRun(runId, tenantId, describeConnectorTypeNotExecutable(row.name, row.type))
+        return
+      }
+
+      try {
+        resolvedConnectors.set(connectorId, resolveConnectorInstance(row))
+      } catch (err) {
+        if (err instanceof ConnectorConfigDecryptionError) {
+          await failRun(runId, tenantId, describeConnectorConfigUndecryptable(row.name))
           return
         }
         throw err
@@ -118,21 +177,28 @@ export const executionWorker = new Worker<ExecutionJob>(
     }
 
     // Labels por nodo, precalculados en una sola pasada ANTES del loop (ADR
-    // 0006): si dos nodos usan el mismo agente, sus artefactos comparten
-    // `agentName`/`agentRole` y el bloque `### Salida de X` de cada uno
-    // colisionaría en el prompt del sucesor — se resuelve con un sufijo
-    // `· paso N` sobre TODOS los nodos que comparten el label base, no sólo
-    // el segundo, para que nunca queden dos labels idénticos en el mismo run.
+    // 0006), ahora sobre TODA la secuencia (agentes y conectores): si dos
+    // nodos comparten el mismo label base (mismo agente en dos nodos, o
+    // mismo conector en dos nodos), su bloque `### Salida de X` colisionaría
+    // en el prompt de un sucesor — se resuelve con un sufijo `· paso N` sobre
+    // TODOS los nodos que comparten el label base, no sólo el segundo.
+    const baseLabelFor = (node: WorkflowNode): string => {
+      if (node.nodeType === 'agent') {
+        const agent = agentsById.get(node.agentId!)!
+        return `${agent.name} (${agent.roleName})`
+      }
+      const connector = resolvedConnectors.get(node.connectorId!)!
+      return `${connector.name} (conector ${connector.type})`
+    }
+
     const baseLabelCounts = new Map<string, number>()
-    for (const node of agentSteps) {
-      const agent = agentsById.get(node.agentId!)!
-      const baseLabel = `${agent.name} (${agent.roleName})`
+    for (const node of steps) {
+      const baseLabel = baseLabelFor(node)
       baseLabelCounts.set(baseLabel, (baseLabelCounts.get(baseLabel) ?? 0) + 1)
     }
     const labelByNodeId = new Map<string, string>()
-    agentSteps.forEach((node, idx) => {
-      const agent = agentsById.get(node.agentId!)!
-      const baseLabel = `${agent.name} (${agent.roleName})`
+    steps.forEach((node, idx) => {
+      const baseLabel = baseLabelFor(node)
       labelByNodeId.set(
         node.id,
         (baseLabelCounts.get(baseLabel) ?? 0) > 1 ? `${baseLabel} · paso ${idx + 1}` : baseLabel,
@@ -141,144 +207,248 @@ export const executionWorker = new Worker<ExecutionJob>(
 
     // 4. Reclamar el run: la fase es el lease (ADR 0004). Si otro ejecutor ya lo
     // tomó, ya lo barrió el sweeper, o ya terminó, count === 0 y salimos sin
-    // gastar cuota del proveedor ni duplicar artefactos.
+    // gastar cuota del proveedor ni duplicar artefactos ni disparar nada.
     const claim = await prisma.workflowRun.updateMany({
       where: { id: runId, tenantId, phase: 'queued' },
       data:  { phase: 'running' },
     })
     if (claim.count === 0) return
 
-    // 5. Execute each agent in sequence. Las salidas se acumulan en memoria
-    // por nodo (ADR 0006) — nunca se releen de la base, no hay reanudación
-    // de runs (ADR 0004).
+    // 5. Execute each step in sequence — agentes y conectores intercalados en
+    // su orden topológico real (ADR 0008). Las salidas de agente se acumulan
+    // en memoria por nodo (ADR 0006) — nunca se releen de la base, no hay
+    // reanudación de runs (ADR 0004). Un conector nunca aporta a
+    // `outputsByNodeId`: no produce texto para sus sucesores.
     const outputsByNodeId = new Map<string, PredecessorOutput>()
 
-    for (let step = 0; step < agentSteps.length; step++) {
-      const node = agentSteps[step]
-      const agentId = node.agentId!
-      const agent = agentsById.get(agentId)!
-      const modelConfig = resolvedConfigs.get(agentId)!
-
-      // Load skills
-      const skills = await prisma.agentSkill.findMany({
-        where: { id: { in: agent.skillIds }, tenantId },
-      })
-
-      // Build prompt with context. `previousOutput` se elimina (ADR 0006): el
-      // mensaje `user` de abajo es el único canal para las salidas de
-      // predecesores, sin duplicar contenido escapado en JSON.
-      const systemPrompt = buildSystemPrompt(
-        agent.systemPrompt,
-        skills,
-        {
-          ...context.data,
-          triggerType: context.triggerType,
-          entityType:  context.entityType,
-          entityId:    context.entityId,
-        },
-      )
-
-      // Predecesores directos de este nodo (ADR 0006), ya en el orden en que
-      // corrieron. Un predecesor que no es un nodo de agente (hoy: un
-      // `connector`, que este worker todavía no ejecuta — D4/1.4) no está en
-      // `outputsByNodeId`: entra al mensaje como `content: null` y se omite.
-      const predecessorIds = orderResult.predecessorsByNodeId[node.id] ?? []
-      const predecessors: PredecessorOutput[] = predecessorIds.map((predId) => {
+    // Predecesores directos de un nodo, ya en el orden en que corrieron
+    // (ADR 0006). Un predecesor que no produjo texto (un conector, o un
+    // agente cuyo output todavía no se resolvió — no debería pasar dentro de
+    // un orden topológico válido) entra con `content: null` y se omite del
+    // render.
+    const resolvePredecessorsFor = (nodeId: string): PredecessorOutput[] => {
+      const predecessorIds = orderResult.predecessorsByNodeId[nodeId] ?? []
+      return predecessorIds.map((predId) => {
         const output = outputsByNodeId.get(predId)
         if (output) return output
         return {
           nodeId:  predId,
           label:   labelByNodeId.get(predId) ?? predId,
           content: null,
-          reason:  'no_text_output',
+          reason:  'no_text_output' as const,
         }
       })
-      const userMessage = buildStepUserMessage(predecessors, step)
+    }
 
-      // Call LLM. deadlineMs 240s: un run asincrónico tolera más tiempo que
-      // una request HTTP sincrónica (ver ADR 0002).
-      const provider = createLLMProvider(modelConfig, { deadlineMs: 240_000 })
-      const response = await provider.complete(
-        [
-          { role: 'system', content: systemPrompt },
-          { role: 'user',   content: userMessage },
-        ],
-        // Sin esto, los mensajes de causa de `ProviderError` que sugieren
-        // "bajá maxTokens en la configuración del agente" ante un timeout o
-        // un bad_request eran falsos: el provider caía a sus defaults
-        // hardcodeados y nunca veía el `maxTokens`/`temperature`/`topP` que
-        // el agente tiene configurado (QA H4).
-        {
-          maxTokens:   modelConfig.maxTokens,
-          temperature: modelConfig.temperature,
-          topP:        modelConfig.topP,
-        },
+    for (let step = 0; step < steps.length; step++) {
+      const node = steps[step]
+
+      if (node.nodeType === 'agent') {
+        const agentId      = node.agentId!
+        const agent        = agentsById.get(agentId)!
+        const modelConfig  = resolvedConfigs.get(agentId)!
+
+        const skills = await prisma.agentSkill.findMany({
+          where: { id: { in: agent.skillIds }, tenantId },
+        })
+
+        // Build prompt with context. `previousOutput` se elimina (ADR 0006):
+        // el mensaje `user` de abajo es el único canal para las salidas de
+        // predecesores, sin duplicar contenido escapado en JSON.
+        const systemPrompt = buildSystemPrompt(
+          agent.systemPrompt,
+          skills,
+          {
+            ...context.data,
+            triggerType: context.triggerType,
+            entityType:  context.entityType,
+            entityId:    context.entityId,
+          },
+        )
+
+        const predecessors = resolvePredecessorsFor(node.id)
+        const userMessage   = buildStepUserMessage(predecessors, step)
+
+        // Call LLM. deadlineMs 240s: un run asincrónico tolera más tiempo que
+        // una request HTTP sincrónica (ver ADR 0002).
+        const provider = createLLMProvider(modelConfig, { deadlineMs: 240_000 })
+        const response = await provider.complete(
+          [
+            { role: 'system', content: systemPrompt },
+            { role: 'user',   content: userMessage },
+          ],
+          {
+            maxTokens:   modelConfig.maxTokens,
+            temperature: modelConfig.temperature,
+            topP:        modelConfig.topP,
+          },
+        )
+
+        await prisma.agentArtifact.create({
+          data: {
+            runId,
+            nodeId:    node.id,
+            agentId:   agent.id,
+            agentName: agent.name,
+            agentRole: agent.roleName,
+            step,
+            content:   response.content,
+            approved:  false,
+          },
+        })
+
+        outputsByNodeId.set(node.id, {
+          nodeId:  node.id,
+          label:   labelByNodeId.get(node.id)!,
+          agentId: agent.id,
+          content: response.content,
+        })
+
+        // Avanzar el paso: condicional al lease. Si el barrido de runs
+        // colgados ganó de mano (count === 0), salimos sin ejecutar más
+        // pasos ni volver a llamar al proveedor — el run ya quedó `failed`.
+        const advance = await prisma.workflowRun.updateMany({
+          where: { id: runId, phase: 'running' },
+          data:  { currentStep: step + 1 },
+        })
+        if (advance.count === 0) return
+
+        continue
+      }
+
+      // node.nodeType === 'connector' (D1/D3/D4/D5 de 1.4, ADR 0008)
+      const connectorId = node.connectorId!
+      const connector    = resolvedConnectors.get(connectorId)!
+
+      const predecessors = resolvePredecessorsFor(node.id)
+      const contributing = predecessors.filter(
+        (p): p is PredecessorOutput & { content: string } => p.content !== null,
       )
+      const agentNames = contributing
+        .map((p) => (p.agentId ? agentsById.get(p.agentId)?.name : undefined))
+        .filter((x): x is string => !!x)
+      const agentRoles = contributing
+        .map((p) => (p.agentId ? agentsById.get(p.agentId)?.roleName : undefined))
+        .filter((x): x is string => !!x)
 
-      // Save artifact
-      const artifact = await prisma.agentArtifact.create({
-        data: {
+      const vars: Record<string, string> = {
+        'run.id':             run.id,
+        'context.entityId':   context.entityId ?? '',
+        'context.entityType': context.entityType ?? '',
+        'artifact.content':   renderPredecessorOutputs(predecessors),
+        'agent.name':         agentNames.join(', '),
+        'agent.role':         agentRoles.join(', '),
+        'workflow.name':      wf.name,
+      }
+
+      const message = renderConnectorMessage(connector.messageTemplate, vars)
+      if (message.trim() === '') {
+        await failRun(
           runId,
-          nodeId:    node.id,
-          agentId:   agent.id,
-          agentName: agent.name,
-          agentRole: agent.roleName,
-          step,
-          content:   response.content,
-          approved:  false,
-        },
-      })
+          tenantId,
+          `El conector "${connector.name}" quedó sin mensaje que enviar — revisá su plantilla o sus predecesores.`,
+        )
+        return
+      }
 
-      outputsByNodeId.set(node.id, {
-        nodeId:  node.id,
-        label:   labelByNodeId.get(node.id)!,
-        agentId: agent.id,
-        content: response.content,
-      })
+      if (context.triggerType === 'test-chat') {
+        // Un flujo de prueba disparado desde el chat del panel nunca dispara
+        // un conector de verdad (D4 de 1.4): un humano ya está mirando la
+        // respuesta en vivo en la UI de chat, y este trigger no se usa en
+        // producción. Queda registrado en el log del job, sin gastar el cap
+        // de 20s ni tocar ningún sistema externo.
+        await job.log(
+          `[test-chat] el conector "${connector.name}" (${connector.type}) no se disparó de verdad. ` +
+          `Mensaje que hubiera enviado:\n${message}`,
+        )
+      } else {
+        // D5: refrescar `updatedAt` y re-chequear el lease justo antes del
+        // único paso lento e irreversible del run. `currentStep: step` es el
+        // mismo valor que ya tiene la fila — fuerza el UPDATE igual
+        // (`@updatedAt` de Prisma dispara solo), nunca `data: {}`. Si el
+        // barrido ya ganó de mano (count === 0), salimos sin mandar nada.
+        const alive = await prisma.workflowRun.updateMany({
+          where: { id: runId, tenantId, phase: 'running' },
+          data:  { currentStep: step },
+        })
+        if (alive.count === 0) return
 
-      // Avanzar el paso: condicional al lease. Si el barrido de runs colgados
-      // ganó de mano (count === 0), salimos sin ejecutar más pasos ni volver a
-      // llamar al proveedor — el run ya quedó `failed`.
+        const result = await fireConnector(connector, vars)
+        if (result.status === 'error') {
+          // Defensa extra sobre "nunca ningún valor de `config` en el mensaje
+          // de error" (D4 de 1.4): `fireTelegram` arma la URL con `botToken`
+          // en el path, y un error de red de bajo nivel podría en teoría
+          // arrastrarlo en su `.message`. Redactamos cualquier valor de
+          // `connector.config` antes de truncar, aunque en la práctica los
+          // errores de `fetch`/HTTP no suelen incluir la URL completa.
+          const cause = redactConnectorSecrets(
+            result.error ?? 'fallo desconocido al enviar',
+            connector.config,
+          ).slice(0, PROVIDER_MESSAGE_MAX_LEN)
+          await failRun(
+            runId,
+            tenantId,
+            `El conector "${connector.name}" (${connector.type}) no pudo enviar el mensaje: ${cause}`,
+          )
+          return
+        }
+      }
+
+      // El conector no produce texto para sus sucesores (ADR 0008): no se
+      // escribe `outputsByNodeId` para este nodo — un predecesor conector
+      // siempre entra al mapa de un sucesor con `content: null`.
+
       const advance = await prisma.workflowRun.updateMany({
         where: { id: runId, phase: 'running' },
         data:  { currentStep: step + 1 },
       })
       if (advance.count === 0) return
-
-      // Check if this agent requires HITL approval
-      // (Future: configurable per agent. For now: if it's the last step, mark awaiting approval)
-      if (step === agentIds.length - 1) {
-        // Test-chat runs auto-approve: a human is already watching the reply live in the
-        // chat UI, and this trigger type is never used for real production runs.
-        if (context.triggerType === 'test-chat') {
-          await prisma.agentArtifact.updateMany({
-            where: { runId },
-            data:  { approved: true, approvedBy: 'test-chat', approvedAt: new Date() },
-          })
-          // Condicional al lease (QA H4): consistente con el reclamo y el avance
-          // de paso — si el barrido ya ganó de mano, no pisamos su `failed`.
-          await prisma.workflowRun.updateMany({
-            where: { id: runId, phase: 'running' },
-            data:  { phase: 'complete', completedAt: new Date() },
-          })
-          return
-        }
-
-        // Condicional al lease (QA H4), mismo patrón que el reclamo y el avance
-        // de paso. Solo notificamos el webhook si la transición realmente
-        // ocurrió: si el barrido ya marcó `failed` este run, no tiene sentido
-        // avisar "awaiting_approval" sobre un run que ya no lo está.
-        const toApproval = await prisma.workflowRun.updateMany({
-          where: { id: runId, phase: 'running' },
-          data:  { phase: 'awaiting_approval' },
-        })
-        // Notify via webhook that HITL is needed (partial completion)
-        if (toApproval.count > 0 && run.webhookUrl) {
-          await notifyWebhook(run, 'awaiting_approval')
-        }
-        return  // Worker exits here; HITL route will complete the run
-      }
     }
+
+    // 6. Terminal: al agotarse `steps` decidimos la fase final (ADR 0008). La
+    // aprobación humana deja de depender de "es el último agente de la
+    // secuencia" —un conector puede correr después del último agente que sí
+    // la necesita— y pasa a ser puramente terminal: `awaiting_approval` si
+    // quedó algún `AgentArtifact` sin aprobar en este run, `complete` si no
+    // quedó ninguno. Un flujo de sólo conectores (cero artefactos de agente)
+    // siempre termina en `complete`, nunca en `awaiting_approval`: el barrido
+    // de runs colgados (0.4) ignora esa fase a propósito, así que un run ahí
+    // sin nada que aprobar quedaría colgado para siempre (invariante 6).
+    if (context.triggerType === 'test-chat') {
+      // Test-chat runs auto-approve: a human is already watching the reply
+      // live in the chat UI, and this trigger type is never used for real
+      // production runs.
+      await prisma.agentArtifact.updateMany({
+        where: { runId, approved: false },
+        data:  { approved: true, approvedBy: 'test-chat', approvedAt: new Date() },
+      })
+      const toComplete = await prisma.workflowRun.updateMany({
+        where: { id: runId, phase: 'running' },
+        data:  { phase: 'complete', completedAt: new Date() },
+      })
+      if (toComplete.count > 0 && run.webhookUrl) await notifyWebhook(run, 'complete')
+      return
+    }
+
+    const pendingApproval = await prisma.agentArtifact.findFirst({
+      where:  { runId, approved: false },
+      select: { id: true },
+    })
+
+    if (pendingApproval) {
+      const toApproval = await prisma.workflowRun.updateMany({
+        where: { id: runId, phase: 'running' },
+        data:  { phase: 'awaiting_approval' },
+      })
+      if (toApproval.count > 0 && run.webhookUrl) await notifyWebhook(run, 'awaiting_approval')
+      return
+    }
+
+    const toComplete = await prisma.workflowRun.updateMany({
+      where: { id: runId, phase: 'running' },
+      data:  { phase: 'complete', completedAt: new Date() },
+    })
+    if (toComplete.count > 0 && run.webhookUrl) await notifyWebhook(run, 'complete')
   },
   { connection: redis, concurrency: 5 },
 )
@@ -288,6 +458,23 @@ executionWorker.on('failed', (job, err) => {
 })
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/**
+ * Reemplaza cualquier ocurrencia literal de un valor de `config` (secreto o
+ * no — `botToken`, `webhookUrl`, `url`, etc.) dentro de un texto de error por
+ * `[redactado]`. `fireTelegram` arma la URL de destino con `botToken` en el
+ * path; un error de red de bajo nivel podría en teoría ecoar esa URL en su
+ * mensaje. Barata y defensiva: no asume qué formato tiene el error de cada
+ * proveedor, sólo garantiza que ningún valor de config sobrevive al mensaje
+ * que termina en `WorkflowRun.error`, visible por API.
+ */
+function redactConnectorSecrets(text: string, config: Record<string, string>): string {
+  let out = text
+  for (const value of Object.values(config)) {
+    if (value) out = out.split(value).join('[redactado]')
+  }
+  return out
+}
 
 async function failRun(runId: string, tenantId: string, error: string) {
   // Condicional al lease (ADR 0004) y acotado por tenantId (invariante 1, QA

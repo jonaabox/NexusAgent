@@ -1,8 +1,11 @@
 import { useEffect, useState } from 'react'
 import { useWorkflowStore } from '../store/useWorkflowStore'
 import { useChatTestStore } from '../store/useChatTestStore'
+import { useWorkflowValidation } from '../hooks/useWorkflowValidation'
+import { WorkflowValidationPanel } from '../components/workflow/WorkflowValidationPanel'
+import type { Page } from '../components/layout/Sidebar'
 
-export function ChatPage() {
+export function ChatPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
   const workflows      = useWorkflowStore((s) => s.workflows)
   const fetchWorkflows  = useWorkflowStore((s) => s.fetchWorkflows)
 
@@ -15,11 +18,35 @@ export function ChatPage() {
   const [input, setInput]           = useState('')
   const [expandedId, setExpandedId] = useState<string | null>(null)
 
+  const validation = useWorkflowValidation(workflowId)
+
+  // Override manual del composer ("Probar igual, puede fallar"): estado local
+  // del componente, no persiste. Se resetea cada vez que cambia el flujo
+  // seleccionado; un refetch que confirme que el flujo sigue roto NO lo
+  // vuelve a desactivar (solo cambiar de flujo lo hace).
+  const [forcedOverride, setForcedOverride] = useState(false)
+  useEffect(() => { setForcedOverride(false) }, [workflowId])
+
   useEffect(() => { fetchWorkflows() }, [fetchWorkflows])
+
+  const data = validation.data
+  const isEmptyFlow = !!data && data.issues.length === 1 && data.issues[0].code === 'empty_workflow'
+  const hasBlockingErrors = !!data && !isEmptyFlow && data.counts.error > 0
+
+  const composerDisabled =
+    !workflowId || sending || isEmptyFlow || (hasBlockingErrors && !forcedOverride)
+
+  const composerPlaceholder = !workflowId
+    ? 'Elegí un flujo primero'
+    : isEmptyFlow
+    ? 'Este flujo está vacío — no hay nada que probar todavía.'
+    : hasBlockingErrors && !forcedOverride
+    ? 'Resolvé los errores del flujo para poder probarlo'
+    : 'Escribí un mensaje…'
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
-    if (!input.trim() || sending || !workflowId) return
+    if (!input.trim() || composerDisabled) return
     sendMessage(input)
     setInput('')
   }
@@ -44,6 +71,20 @@ export function ChatPage() {
           ))}
         </select>
       </div>
+
+      {workflowId && (
+        <div className="mb-3">
+          <WorkflowValidationPanel validation={validation} onNavigate={onNavigate} />
+          {hasBlockingErrors && !forcedOverride && (
+            <button
+              onClick={() => setForcedOverride(true)}
+              className="mt-2 rounded-lg border border-surface-border px-3 py-1.5 text-xs font-medium text-slate-400 hover:border-brand-500/40 hover:text-brand-400 transition-colors"
+            >
+              Probar igual, puede fallar
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="flex-1 overflow-y-auto rounded-xl border border-surface-border bg-surface-card p-4">
         {!workflowId && (
@@ -105,13 +146,13 @@ export function ChatPage() {
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          disabled={!workflowId || sending}
-          placeholder={workflowId ? 'Escribí un mensaje…' : 'Elegí un flujo primero'}
+          disabled={composerDisabled}
+          placeholder={composerPlaceholder}
           className="flex-1 rounded-lg border border-surface-border bg-surface-card px-3 py-2 text-sm text-slate-200 placeholder-slate-600 focus:border-brand-500 focus:outline-none disabled:opacity-50"
         />
         <button
           type="submit"
-          disabled={!workflowId || sending || !input.trim()}
+          disabled={composerDisabled || !input.trim()}
           className="rounded-lg bg-brand-500 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-600 disabled:opacity-50"
         >
           Enviar

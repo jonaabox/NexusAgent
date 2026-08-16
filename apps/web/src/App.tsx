@@ -25,8 +25,8 @@ export default function App() {
       <main className="flex-1 overflow-y-auto">
         {activePage === 'dashboard'  && <DashboardPage />}
         {activePage === 'agents'     && <AgentsPage />}
-        {activePage === 'workflows'  && <WorkflowsPage />}
-        {activePage === 'chat'       && <ChatPage />}
+        {activePage === 'workflows'  && <WorkflowsPage onNavigate={setActivePage} />}
+        {activePage === 'chat'       && <ChatPage onNavigate={setActivePage} />}
         {activePage === 'hitl'       && <HitlPage />}
         {activePage === 'connectors' && <ConnectorsPage />}
         {activePage === 'logs'       && <LogsPage />}

@@ -10,7 +10,7 @@
  * Ninguna función de este módulo loguea ni serializa el plaintext de la clave
  * en ningún error, ni lo devuelve dentro de un mensaje de error.
  */
-import type { AgentModelConfig, ResolvedModelConfig } from '@nexus/agent-core'
+import type { AgentModelConfig, ResolvedModelConfig, ResolvedConnectorInstance, ConnectorType } from '@nexus/agent-core'
 import { decrypt, encrypt } from './encrypt'
 
 /** Fila mínima necesaria para resolver la config de modelo de un agente. */
@@ -137,5 +137,39 @@ export function decryptConnectorConfig(
     return parsed as Record<string, string>
   } catch {
     throw new ConnectorConfigDecryptionError(connectorId)
+  }
+}
+
+/** Fila mínima necesaria para resolver un `ResolvedConnectorInstance` (1.4). */
+export interface ConnectorSecretSource {
+  id:              string
+  tenantId:        string
+  type:            string
+  name:            string
+  configEncrypted: unknown
+  messageTemplate: string
+  enabled:         boolean
+}
+
+/**
+ * Arma el `ResolvedConnectorInstance` de un conector: descifra
+ * `configEncrypted` (la config completa, incluidos los campos secretos — a
+ * diferencia del agente, un conector no tiene columna de secreto separada,
+ * ver ADR 0003 "Consecuencias") y arma el objeto que `fireConnector` exige.
+ * Espejo exacto de `resolveAgentModelConfig` para el mismo pre-vuelo del
+ * worker (ADR 0008, D2 de 1.4): si el ciphertext es ilegible, propaga
+ * `ConnectorConfigDecryptionError` (lanzada por `decryptConnectorConfig`)
+ * en vez de devolver una config parcial.
+ */
+export function resolveConnectorInstance(row: ConnectorSecretSource): ResolvedConnectorInstance {
+  const config = decryptConnectorConfig(row.configEncrypted, row.id)
+  return {
+    id:              row.id,
+    tenantId:        row.tenantId,
+    type:            row.type as ConnectorType,
+    name:            row.name,
+    config,
+    messageTemplate: row.messageTemplate,
+    enabled:         row.enabled,
   }
 }

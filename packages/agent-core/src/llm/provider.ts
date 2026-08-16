@@ -58,7 +58,10 @@ export class ProviderError extends Error {
 }
 
 const MAX_RETRY_AFTER_MS = 30_000
-const PROVIDER_MESSAGE_MAX_LEN = 300
+// Exportado: el worker (1.4/D4) trunca la causa de fallo de un conector al
+// mismo límite, para que los mensajes de `failRun` sean consistentes sin
+// duplicar el número mágico.
+export const PROVIDER_MESSAGE_MAX_LEN = 300
 const JITTER_RATIO = 0.3 // ±30%
 
 const DEFAULT_RETRY_POLICY: RetryPolicy = {
