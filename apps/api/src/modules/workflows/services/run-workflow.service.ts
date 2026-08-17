@@ -14,6 +14,9 @@ export async function startWorkflowRun(params: {
   context:    WorkflowContext
   webhookUrl?: string
   webhookSecret?: string
+  idempotencyKey?: string
+  /** Sólo al continuar tras aprobar una compuerta (ADR 0010). */
+  parent?: { runId: string; startFromNodeId: string; ancestorRunIds: string[] }
 }): Promise<{ runId: string; phase: RunPhase; message: string }> {
   const workflow = await prisma.workflowDefinition.findFirst({
     where: { id: params.workflowId, tenantId: params.tenantId },
@@ -30,6 +33,10 @@ export async function startWorkflowRun(params: {
       webhookUrl:    params.webhookUrl,
       webhookSecret: params.webhookSecret,
       phase:         'queued',
+      idempotencyKey: params.idempotencyKey,
+      parentRunId:     params.parent?.runId,
+      startFromNodeId: params.parent?.startFromNodeId,
+      ancestorRunIds:  params.parent?.ancestorRunIds ?? [],
     },
   })
 

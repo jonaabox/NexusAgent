@@ -23,6 +23,7 @@ export type ProviderErrorKind =
   | 'tool_call_limit'
   | 'bad_request'
   | 'auth'
+  | 'context_overflow'
 
 interface ProviderErrorInit {
   kind: ProviderErrorKind
@@ -306,6 +307,26 @@ async function classifyHttpError(res: Response): Promise<ProviderError> {
   }
 
   if (status === 400 || status === 404 || status === 422) {
+    const isContextOverflow =
+      providerMessage.toLowerCase().includes('context length') ||
+      providerMessage.toLowerCase().includes('context window') ||
+      providerMessage.toLowerCase().includes('maximum context') ||
+      providerMessage.toLowerCase().includes('context_length_exceeded') ||
+      providerMessage.toLowerCase().includes('too many tokens') ||
+      (providerMessage.toLowerCase().includes('requested') &&
+        providerMessage.toLowerCase().includes('tokens') &&
+        providerMessage.toLowerCase().includes('max_tokens'));
+
+    if (isContextOverflow) {
+      return new ProviderError({
+        kind:            'context_overflow',
+        message:         `NVIDIA NIM error ${status}: ventana de contexto excedida`,
+        retryable:       false,
+        statusCode:      status,
+        providerMessage,
+      })
+    }
+
     return new ProviderError({
       kind:            'bad_request',
       message:         `NVIDIA NIM error ${status}: pedido inválido`,
@@ -460,6 +481,10 @@ function describeFailure(
       return `NVIDIA NIM rechazó el pedido (${err.statusCode ?? 's/d'}) ${attemptsInfo}. `
         + `Revisá el modelId y maxTokens configurados en el agente.`
         + (err.providerMessage ? ` Detalle del proveedor: ${err.providerMessage}` : '')
+    case 'context_overflow':
+      return `El prompt e historial de este paso excede el límite de tokens (contexto) del modelo ${attemptsInfo}. `
+        + `Probá removiendo habilidades (skills) o acortando el input inicial. `
+        + (err.providerMessage ? `Detalle del proveedor: ${err.providerMessage}` : '')
     case 'tool_call_limit':
       return `El modelo insistió en pedir varias herramientas a la vez ${attemptsInfo}: `
         + `este modelo no soporta múltiples tool calls por turno vía NVIDIA NIM.`

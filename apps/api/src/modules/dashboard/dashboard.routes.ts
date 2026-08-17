@@ -12,7 +12,12 @@ export async function dashboardRoutes(app: FastifyInstance) {
       prisma.agentTemplate.count({ where: { tenantId } }),
       prisma.workflowDefinition.count({ where: { tenantId } }),
       prisma.workflowRun.count({ where: { tenantId, createdAt: { gte: today } } }),
-      prisma.workflowRun.count({ where: { tenantId, phase: 'awaiting_approval' } }),
+      prisma.workflowRun.count({
+        where: {
+          tenantId,
+          phase: { in: ['awaiting_approval', 'awaiting_gate'] },
+        },
+      }),
     ])
 
     return reply.send({ totalAgents, totalWorkflows, runsToday, pendingHitl })

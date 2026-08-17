@@ -16,6 +16,12 @@ import { workflowsRoutes }   from './modules/workflows/workflows.routes'
 import { chatTestRoutes }    from './modules/workflows/chat-test.routes'
 import { connectorsRoutes }  from './modules/connectors/connectors.routes'
 
+declare module 'fastify' {
+  interface FastifyInstance {
+    authenticate: any
+  }
+}
+
 export async function buildApp() {
   const app = Fastify({ logger: { level: 'info' } })
 

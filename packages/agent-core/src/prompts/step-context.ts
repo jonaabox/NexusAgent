@@ -15,6 +15,11 @@ export interface PredecessorOutput {
   nodeId:   string
   label:    string
   agentId?: string
+  /** Sólo para predecesores sembrados desde runs ancestros (ADR 0010):
+   * no están en el agentsById del pre-vuelo del run hijo,
+   * de modo que el nombre y rol del agente deben viajar en el propio output. */
+  agentName?: string
+  agentRole?: string
   content:  string | null
   reason?:  'no_text_output' | 'not_executed'
 }

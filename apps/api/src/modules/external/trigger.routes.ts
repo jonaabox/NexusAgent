@@ -7,6 +7,7 @@
  */
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
+import { Prisma } from '@prisma/client'
 import { prisma } from '../../config/database'
 import { startWorkflowRun, WorkflowNotFoundError } from '../workflows/services/run-workflow.service'
 
@@ -37,6 +38,7 @@ export async function externalRoutes(app: FastifyInstance) {
     if (!body.success) return reply.status(400).send({ error: body.error.flatten() })
 
     const { workflowId, context, webhookUrl, webhookSecret } = body.data
+    const idempotencyKey = req.headers['idempotency-key'] as string | undefined
 
     req.log.info({
       tag:      'external.trigger.received',
@@ -44,7 +46,27 @@ export async function externalRoutes(app: FastifyInstance) {
       workflowId,
       context,
       webhookUrl,
+      idempotencyKey,
     }, `[/external/trigger] payload from tenant=${tenant.slug}`)
+
+    if (idempotencyKey) {
+      const existing = await prisma.workflowRun.findUnique({
+        where: {
+          tenantId_idempotencyKey: {
+            tenantId: tenant.id,
+            idempotencyKey,
+          },
+        },
+      })
+      if (existing) {
+        req.log.info({ tag: 'external.trigger.idempotent', runId: existing.id }, 'Trigger duplicado evitado por idempotencia.')
+        return reply.status(200).send({
+          runId:    existing.id,
+          phase:    existing.phase,
+          message:  'Workflow run already exists (idempotent request)',
+        })
+      }
+    }
 
     try {
       const result = await startWorkflowRun({
@@ -53,10 +75,46 @@ export async function externalRoutes(app: FastifyInstance) {
         context,
         webhookUrl,
         webhookSecret,
+        idempotencyKey,
       })
       return reply.status(202).send(result)
     } catch (err) {
       if (err instanceof WorkflowNotFoundError) return reply.status(404).send({ error: 'Workflow not found' })
+
+      // Ventana de carrera (TOCTOU) entre el `findUnique` de arriba y el
+      // `create` de `startWorkflowRun`: dos requests concurrentes con la
+      // misma Idempotency-Key pueden pasar los dos el chequeo previo, y el
+      // segundo `create` choca contra `@@unique([tenantId, idempotencyKey])`
+      // con el código P2002 de Prisma. En vez de dejar que se propague como
+      // 500 crudo, volvemos a leer la fila (ahora sí existe, la creó el
+      // request que ganó la carrera) y devolvemos el run existente — el
+      // mismo comportamiento idempotente del camino feliz de arriba.
+      if (
+        idempotencyKey &&
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === 'P2002'
+      ) {
+        const existing = await prisma.workflowRun.findUnique({
+          where: {
+            tenantId_idempotencyKey: {
+              tenantId: tenant.id,
+              idempotencyKey,
+            },
+          },
+        })
+        if (existing) {
+          req.log.info(
+            { tag: 'external.trigger.idempotent.race', runId: existing.id },
+            'Trigger duplicado evitado por idempotencia (carrera resuelta tras P2002).',
+          )
+          return reply.status(200).send({
+            runId:   existing.id,
+            phase:   existing.phase,
+            message: 'Workflow run already exists (idempotent request)',
+          })
+        }
+      }
+
       throw err
     }
   })

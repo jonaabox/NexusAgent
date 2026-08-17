@@ -45,7 +45,7 @@ export interface AgentSkill {
 
 // ── Workflow ──────────────────────────────────────────────────────────────────
 
-export type WorkflowNodeType = 'agent' | 'connector'
+export type WorkflowNodeType = 'agent' | 'connector' | 'approval'
 
 export interface WorkflowNode {
   id:            string
@@ -53,6 +53,8 @@ export interface WorkflowNode {
   agentId?:      string
   connectorId?:  string
   connectorType?: ConnectorType
+  /** Sólo en `nodeType: 'approval'` — texto que ve el humano que decide (ADR 0010). Máx 500. */
+  approvalMessage?: string
   x:             number
   y:             number
 }
@@ -246,7 +248,11 @@ export function describeCycle(blockedNodeIds: string[]): string {
 
 // ── Workflow Run (execution instance) ────────────────────────────────────────
 
-export type RunPhase = 'queued' | 'running' | 'awaiting_approval' | 'complete' | 'failed'
+/**
+ * `awaiting_gate` es terminal — el run llegó a un nodo `approval` y ningún
+ * ejecutor lo vuelve a tocar; la continuación, si se aprueba, es un run hijo.
+ */
+export type RunPhase = 'queued' | 'running' | 'awaiting_approval' | 'awaiting_gate' | 'complete' | 'failed'
 
 export interface WorkflowRun {
   id:            string
@@ -262,6 +268,14 @@ export interface WorkflowRun {
   createdAt:     string
   completedAt?:  string
   artifacts:     AgentArtifact[]
+
+  // ── Encadenamiento por compuerta de aprobación (ADR 0010) ──
+  parentRunId?:    string
+  ancestorRunIds:  string[]
+  startFromNodeId?: string
+  haltedAtNodeId?:  string
+  gateDecidedBy?:   string
+  gateFeedback?:    string
 }
 
 export interface WorkflowContext {
@@ -468,4 +482,6 @@ export interface WebhookCallbackPayload {
     approved:  boolean
   }>
   completedAt: string
+  haltedAtNodeId?: string
+  parentRunId?:   string
 }

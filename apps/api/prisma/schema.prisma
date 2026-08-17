@@ -111,16 +111,28 @@ model WorkflowRun {
   webhookUrl    String?   // where to POST the callback when complete
   webhookSecret String?   // HMAC secret for callback signature
   // Execution state
-  phase         String    @default("queued")  // queued|running|awaiting_approval|complete|failed
+  phase         String    @default("queued")  // queued|running|awaiting_approval|awaiting_gate|complete|failed
   currentStep   Int       @default(0)
   error         String?
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt @default(now())
   completedAt   DateTime?
+  idempotencyKey String?
+
+  // ── Encadenamiento por compuerta de aprobación (ADR 0010) ──
+  parentRunId    String?   // run cuya aprobación de compuerta creó este run. null = run raíz.
+  ancestorRunIds String[]  @default([])  // todos los runs anteriores del mismo flujo lógico, del más viejo al más nuevo. [] = run raíz.
+  startFromNodeId String?  // sólo en runs hijos: nodo `approval` aprobado. El hijo ejecuta desde el paso SIGUIENTE a este nodo.
+  haltedAtNodeId String?   // sólo en runs que llegaron a una compuerta: nodo `approval` donde se cortó.
+  gateDecidedBy  String?   // userId del humano que aprobó o rechazó la compuerta. null si nadie decidió.
+  gateFeedback   String?   // comentario del humano al decidir. null si no dejó.
 
   tenant        Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   workflow      WorkflowDefinition @relation(fields: [workflowId], references: [id])
   artifacts     AgentArtifact[]
+
+  @@unique([tenantId, idempotencyKey])
+  @@index([parentRunId])
 }
 
 model AgentArtifact {

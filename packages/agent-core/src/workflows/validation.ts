@@ -23,7 +23,7 @@ import { EXECUTABLE_CONNECTOR_TYPES } from '../connectors/engine'
  * todo el motor.
  */
 export type WorkflowIssueCode =
-  | 'empty_workflow' | 'cycle' | 'orchestrator_missing' | 'orchestrator_not_in_nodes'
+  | 'empty_workflow' | 'cycle' | 'orchestrator_missing' | 'orchestrator_not_in_nodes' | 'approval_node_without_successors'
   | 'empty_sequence' | 'duplicate_node_id' | 'node_unreachable' | 'edge_dangling'
   | 'node_not_executable'
   | 'agent_not_found' | 'agent_missing_api_key' | 'agent_key_undecryptable'
@@ -106,6 +106,16 @@ export function describeConnectorConfigUndecryptable(connectorName: string): str
   return `No se pudo descifrar la configuración del conector "${connectorName}". Puede que FIELD_ENCRYPTION_KEY haya cambiado; volvé a cargarla.`
 }
 
+/** Compuerta alcanzable que no tiene ningún sucesor: pausa el flujo sin nada que ejecutar después. */
+export function describeApprovalNodeWithoutSuccessors(): string {
+  return 'Estas compuertas de aprobación no tienen ningún nodo después: pausan el flujo sin nada que ejecutar al aprobarlas. La aprobación al final del flujo ya ocurre sola, sin compuerta.'
+}
+
+/** Sólo para el worker (ADR 0010): un run hijo cuyo nodo de compuerta ya no existe o dejó de ser alcanzable. */
+export function describeGateNodeGone(nodeId: string): string {
+  return `La compuerta de aprobación ${nodeId} ya no existe en este flujo o dejó de ser alcanzable desde el orquestador: el flujo se editó después de que se aprobó. Volvé a dispararlo desde el principio.`
+}
+
 // ── Mensajes de causa privados de la validación de forma ──────────────────────
 //
 // Sin consumidor fuera de este archivo: a diferencia de los de arriba, no
@@ -148,6 +158,7 @@ function describeNodeNotExecutable(): string {
 function isExecutableNode(node: WorkflowNode): boolean {
   if (node.nodeType === 'agent')     return !!node.agentId
   if (node.nodeType === 'connector') return !!node.connectorId
+  if (node.nodeType === 'approval')  return true   // no referencia nada: es una compuerta (ADR 0010)
   return false
 }
 
@@ -322,6 +333,12 @@ export function validateWorkflowGraph(wf: WorkflowGraph): WorkflowIssue[] {
         message:  describeNodeNotExecutable(),
         nodeIds:  notExecutableIds,
       })
+    }
+
+    const withSuccessors = new Set(wf.edges.filter(e => nodesById.has(e.targetNodeId)).map(e => e.sourceNodeId))
+    const danglingGates = orderResult.order.filter(id => nodesById.get(id)?.nodeType === 'approval' && !withSuccessors.has(id))
+    if (danglingGates.length > 0) {
+      issues.push({ code: 'approval_node_without_successors', severity: 'warning', message: describeApprovalNodeWithoutSuccessors(), nodeIds: danglingGates })
     }
   }
 

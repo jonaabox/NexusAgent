@@ -15,6 +15,7 @@ import {
   describeConnectorDisabled,
   describeConnectorTypeNotExecutable,
   describeConnectorConfigUndecryptable,
+  describeGateNodeGone,
   buildStepUserMessage,
   renderPredecessorOutputs,
   renderConnectorMessage,
@@ -91,7 +92,8 @@ export const executionWorker = new Worker<ExecutionJob>(
       .map((id) => nodesById.get(id)!)
       .filter((n) =>
         (n.nodeType === 'agent' && !!n.agentId) ||
-        (n.nodeType === 'connector' && !!n.connectorId),
+        (n.nodeType === 'connector' && !!n.connectorId) ||
+        (n.nodeType === 'approval'),
       )
 
     if (steps.length === 0) {
@@ -99,8 +101,21 @@ export const executionWorker = new Worker<ExecutionJob>(
       return
     }
 
-    const agentIds = steps.filter((n) => n.nodeType === 'agent').map((n) => n.agentId!)
-    const connectorIds = steps.filter((n) => n.nodeType === 'connector').map((n) => n.connectorId!)
+    console.log(`[Worker Debug] Steps resolved:`, steps.map((n) => `${n.id} (${n.nodeType})`))
+
+    let startIndex = 0
+    if (run.startFromNodeId) {
+      const idx = steps.findIndex((n) => n.id === run.startFromNodeId)
+      if (idx === -1 || steps[idx].nodeType !== 'approval') {
+        await failRun(runId, tenantId, describeGateNodeGone(run.startFromNodeId))
+        return
+      }
+      startIndex = idx + 1
+    }
+
+    const pendingSteps = steps.slice(startIndex)
+    const agentIds = pendingSteps.filter((n) => n.nodeType === 'agent').map((n) => n.agentId!)
+    const connectorIds = pendingSteps.filter((n) => n.nodeType === 'connector').map((n) => n.connectorId!)
 
     // 3. Pre-vuelo de agentes: resolver todos los agentes de la secuencia y
     // descifrar sus claves de modelo ANTES de marcar el run "running" y
@@ -176,6 +191,38 @@ export const executionWorker = new Worker<ExecutionJob>(
       }
     }
 
+    // 5. Execute each step in sequence — agentes y conectores intercalados en
+    // su orden topológico real (ADR 0008). Las salidas de agente se acumulan
+    // en memoria por nodo (ADR 0006) — nunca se releen de la base, no hay
+    // reanudación de runs (ADR 0004). Un conector nunca aporta a
+    // `outputsByNodeId`: no produce texto para sus sucesores.
+    const outputsByNodeId = new Map<string, PredecessorOutput>()
+
+    // Cargar artefactos de ancestros si es un run hijo para sembrar predecessors (ADR 0010)
+    const ancestorIds = [...run.ancestorRunIds]
+    if (run.parentRunId && !ancestorIds.includes(run.parentRunId)) {
+      ancestorIds.push(run.parentRunId)
+    }
+    const ancestorArtifacts = ancestorIds.length > 0
+      ? await prisma.agentArtifact.findMany({
+          where: { runId: { in: ancestorIds } },
+          orderBy: { step: 'asc' },
+        })
+      : []
+
+    for (const artifact of ancestorArtifacts) {
+      if (artifact.nodeId) {
+        outputsByNodeId.set(artifact.nodeId, {
+          nodeId:    artifact.nodeId,
+          label:     '', // Se resuelve tras precalcular los labels por nodo
+          agentId:   artifact.agentId,
+          agentName: artifact.agentName,
+          agentRole: artifact.agentRole,
+          content:   artifact.content,
+        })
+      }
+    }
+
     // Labels por nodo, precalculados en una sola pasada ANTES del loop (ADR
     // 0006), ahora sobre TODA la secuencia (agentes y conectores): si dos
     // nodos comparten el mismo label base (mismo agente en dos nodos, o
@@ -184,11 +231,24 @@ export const executionWorker = new Worker<ExecutionJob>(
     // TODOS los nodos que comparten el label base, no sólo el segundo.
     const baseLabelFor = (node: WorkflowNode): string => {
       if (node.nodeType === 'agent') {
-        const agent = agentsById.get(node.agentId!)!
-        return `${agent.name} (${agent.roleName})`
+        const agent = agentsById.get(node.agentId!)
+        if (agent) {
+          return `${agent.name} (${agent.roleName})`
+        }
+        const seeded = outputsByNodeId.get(node.id)
+        if (seeded && seeded.agentName && seeded.agentRole) {
+          return `${seeded.agentName} (${seeded.agentRole})`
+        }
+        return `Agente descontinuado (${node.agentId})`
       }
-      const connector = resolvedConnectors.get(node.connectorId!)!
-      return `${connector.name} (conector ${connector.type})`
+      if (node.nodeType === 'approval') {
+        return `Compuerta de aprobación`
+      }
+      const connector = resolvedConnectors.get(node.connectorId!)
+      if (connector) {
+        return `${connector.name} (conector ${connector.type})`
+      }
+      return `Conector descontinuado (${node.connectorId})`
     }
 
     const baseLabelCounts = new Map<string, number>()
@@ -205,6 +265,11 @@ export const executionWorker = new Worker<ExecutionJob>(
       )
     })
 
+    // Resolver labels de predecesores sembrados
+    for (const [nodeId, output] of outputsByNodeId.entries()) {
+      output.label = labelByNodeId.get(nodeId) ?? output.label ?? nodeId
+    }
+
     // 4. Reclamar el run: la fase es el lease (ADR 0004). Si otro ejecutor ya lo
     // tomó, ya lo barrió el sweeper, o ya terminó, count === 0 y salimos sin
     // gastar cuota del proveedor ni duplicar artefactos ni disparar nada.
@@ -213,13 +278,6 @@ export const executionWorker = new Worker<ExecutionJob>(
       data:  { phase: 'running' },
     })
     if (claim.count === 0) return
-
-    // 5. Execute each step in sequence — agentes y conectores intercalados en
-    // su orden topológico real (ADR 0008). Las salidas de agente se acumulan
-    // en memoria por nodo (ADR 0006) — nunca se releen de la base, no hay
-    // reanudación de runs (ADR 0004). Un conector nunca aporta a
-    // `outputsByNodeId`: no produce texto para sus sucesores.
-    const outputsByNodeId = new Map<string, PredecessorOutput>()
 
     // Predecesores directos de un nodo, ya en el orden en que corrieron
     // (ADR 0006). Un predecesor que no produjo texto (un conector, o un
@@ -240,8 +298,35 @@ export const executionWorker = new Worker<ExecutionJob>(
       })
     }
 
-    for (let step = 0; step < steps.length; step++) {
+    for (let step = startIndex; step < steps.length; step++) {
       const node = steps[step]
+      console.log(`[Worker Debug] Processing step index ${step}: nodeId = ${node.id}, type = ${node.nodeType}`)
+
+      if (node.nodeType === 'approval') {
+        if (context.triggerType === 'test-chat') {
+          await job.log(`[test-chat] Compuerta de aprobación "${node.id}" omitida automáticamente.`)
+          continue
+        }
+
+        const halt = await prisma.workflowRun.updateMany({
+          where: { id: runId, phase: 'running' },
+          data: {
+            phase: 'awaiting_gate',
+            haltedAtNodeId: node.id,
+          },
+        })
+        if (halt.count > 0 && run.webhookUrl) {
+          await notifyWebhook(
+            {
+              ...run,
+              haltedAtNodeId: node.id,
+              tenantId,
+            },
+            'awaiting_gate',
+          )
+        }
+        return
+      }
 
       if (node.nodeType === 'agent') {
         const agentId      = node.agentId!
@@ -478,40 +563,96 @@ function redactConnectorSecrets(text: string, config: Record<string, string>): s
 
 async function failRun(runId: string, tenantId: string, error: string) {
   // Condicional al lease (ADR 0004) y acotado por tenantId (invariante 1, QA
-  // H2): si el run ya salió de queued/running (por ejemplo el sweeper ya lo
-  // marcó failed, o ya llegó a awaiting_approval/complete), no lo pisamos; y
-  // un `runId` que no pertenece a este tenant nunca se toca, aunque hoy el
-  // único productor de jobs siempre encola el par runId/tenantId consistente.
-  await prisma.workflowRun.updateMany({
+  // H2). Recuperamos la configuración de webhook antes de la actualización.
+  const run = await prisma.workflowRun.findFirst({
+    where: { id: runId, tenantId },
+    select: {
+      id: true,
+      workflowId: true,
+      externalId: true,
+      externalType: true,
+      webhookUrl: true,
+      webhookSecret: true,
+    }
+  })
+
+  const claim = await prisma.workflowRun.updateMany({
     where: { id: runId, tenantId, phase: { in: ['queued', 'running'] } },
     data:  { phase: 'failed', error, completedAt: new Date() },
   })
+
+  if (claim.count > 0 && run && run.webhookUrl) {
+    try {
+      await notifyWebhook({ ...run, tenantId, error }, 'failed')
+    } catch (e) {
+      console.error(`[failRun] Error indirecto al notificar webhook fallido del run ${runId}:`, e)
+    }
+  }
 }
 
 async function notifyWebhook(
-  run: { id: string; workflowId: string; externalId: string | null; externalType: string | null; webhookUrl: string | null; webhookSecret: string | null },
+  run: {
+    id: string
+    tenantId: string
+    workflowId: string
+    externalId: string | null
+    externalType: string | null
+    webhookUrl: string | null
+    webhookSecret: string | null
+    error?: string | null
+    haltedAtNodeId?: string | null
+    parentRunId?: string | null
+  },
   phase: string,
 ) {
   if (!run.webhookUrl) return
 
   const artifacts = await prisma.agentArtifact.findMany({ where: { runId: run.id } })
 
-  await sendWebhookCallback(run.webhookUrl, run.webhookSecret ?? undefined, {
-    runId:        run.id,
-    workflowId:   run.workflowId,
-    phase:        phase as 'awaiting_approval' | 'complete' | 'failed',
-    externalId:   run.externalId ?? undefined,
-    externalType: run.externalType ?? undefined,
-    artifacts:    artifacts.map((a) => ({
-      step:      a.step,
-      nodeId:    a.nodeId ?? undefined,
-      agentName: a.agentName,
-      agentRole: a.agentRole,
-      content:   a.content,
-      approved:  a.approved,
-    })),
-    completedAt: new Date().toISOString(),
-  })
+  try {
+    await sendWebhookCallback(run.webhookUrl, run.webhookSecret ?? undefined, {
+      runId:        run.id,
+      workflowId:   run.workflowId,
+      phase:        phase as any,
+      externalId:   run.externalId ?? undefined,
+      externalType: run.externalType ?? undefined,
+      artifacts:    artifacts.map((a) => ({
+        step:      a.step,
+        nodeId:    a.nodeId ?? undefined,
+        agentName: a.agentName,
+        agentRole: a.agentRole,
+        content:   a.content,
+        approved:  a.approved,
+      })),
+      completedAt: new Date().toISOString(),
+      haltedAtNodeId: run.haltedAtNodeId ?? undefined,
+      parentRunId:    run.parentRunId ?? undefined,
+    })
+  } catch (err: any) {
+    console.error(`[notifyWebhook] Falló al entregar el webhook para el run ${run.id}:`, err)
+
+    // Acotado por tenantId (invariante 1, QA H1) y solo cuando el run ya
+    // terminó en `failed` por otra causa: ahí tiene sentido anexar el detalle
+    // de la falla de ENTREGA al mismo `error`, que ya existe. Si el run
+    // terminó bien (`complete`, el webhook de éxito es el que no se pudo
+    // entregar) o sigue `awaiting_approval`, un fallo de entrega del webhook
+    // NO es una falla del run en sí — no lo pisamos con esto (dejaría un run
+    // exitoso con causa de error poblada, engañoso para quien lo lea
+    // después). Esta sesión no agrega un campo dedicado para "webhook no
+    // entregado" (no se toca el modelo de datos): la falla queda igual
+    // visible en el log de arriba.
+    const currentRun = await prisma.workflowRun.findFirst({
+      where:  { id: run.id, tenantId: run.tenantId },
+      select: { error: true },
+    })
+    if (currentRun?.error) {
+      const newError = `${currentRun.error} | [Webhook Error]: ${err.message}`
+      await prisma.workflowRun.updateMany({
+        where: { id: run.id, tenantId: run.tenantId, phase: 'failed' },
+        data:  { error: newError.slice(0, 1000) },
+      })
+    }
+  }
 }
 
 export { notifyWebhook }

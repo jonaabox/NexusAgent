@@ -22,6 +22,7 @@ const phaseBadge: Record<string, string> = {
   queued:              'bg-slate-500/20 text-slate-400',
   running:             'bg-sky-500/20 text-sky-400',
   awaiting_approval:   'bg-amber-500/20 text-amber-400',
+  awaiting_gate:       'bg-purple-500/20 text-purple-400',
   complete:            'bg-emerald-500/20 text-emerald-400',
   failed:              'bg-red-500/20 text-red-400',
 }

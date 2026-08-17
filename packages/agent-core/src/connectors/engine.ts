@@ -45,27 +45,30 @@ export function renderConnectorMessage(template: string, vars: Record<string, st
 const CONNECTOR_TIMEOUT_MS = 20_000
 
 /**
- * Fetch con cap duro de `CONNECTOR_TIMEOUT_MS` **por llamada**. A diferencia
- * del bug de patrón que ya existe en `llm/provider.ts` (ahí `clearTimeout`
- * corre en el `finally` del `fetch`, así que `res.json()/res.text()`
- * posterior queda FUERA del timeout y un servidor que gotea la respuesta sin
- * cerrarla cuelga igual pese al cap), acá el timer NO se limpia en este
- * helper: se lo devolvemos al llamador (`clear`) para que lo dispare recién
- * después de terminar de leer el cuerpo completo de la respuesta.
+ * Fetch con cap duro de `timeoutMs` **por llamada** (default
+ * `CONNECTOR_TIMEOUT_MS`, 20s — los conectores; `sendWebhookCallback` pasa su
+ * propio cap de 15s, un límite distinto a propósito). A diferencia del bug de
+ * patrón que ya existe en `llm/provider.ts` (ahí `clearTimeout` corre en el
+ * `finally` del `fetch`, así que `res.json()/res.text()` posterior queda
+ * FUERA del timeout y un servidor que gotea la respuesta sin cerrarla cuelga
+ * igual pese al cap), acá el timer NO se limpia en este helper: se lo
+ * devolvemos al llamador (`clear`) para que lo dispare recién después de
+ * terminar de leer el cuerpo completo de la respuesta.
  */
 async function abortableFetch(
   url: string,
   init: RequestInit,
+  timeoutMs: number = CONNECTOR_TIMEOUT_MS,
 ): Promise<{ res: Response; clear: () => void }> {
   const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), CONNECTOR_TIMEOUT_MS)
+  const timeout = setTimeout(() => controller.abort(), timeoutMs)
   try {
     const res = await fetch(url, { ...init, signal: controller.signal })
     return { res, clear: () => clearTimeout(timeout) }
   } catch (err: any) {
     clearTimeout(timeout)
     if (err?.name === 'AbortError') {
-      throw new Error(`sin respuesta después de ${CONNECTOR_TIMEOUT_MS / 1000}s (timeout)`)
+      throw new Error(`sin respuesta después de ${timeoutMs / 1000}s (timeout)`)
     }
     throw new Error(`error de red — ${err?.message ?? String(err)}`)
   }
@@ -217,6 +220,16 @@ async function fireGmail(_config: Record<string, string>, _message: string, time
 
 // ── Webhook callback (NexusAgent → external project) ─────────────────────────
 
+const CALLBACK_TIMEOUT_MS = 15_000
+
+/**
+ * Error ya formado con causa legible (invariante 6) — status HTTP no-2xx del
+ * receptor del callback, no una falla de red. `sendWebhookCallback` lo lanza
+ * tal cual, sin el prefijo "falla de red" que usa el catch genérico de abajo,
+ * para no confundir las dos causas (QA H2).
+ */
+class WebhookStatusError extends Error {}
+
 export async function sendWebhookCallback(
   url:     string,
   secret:  string | undefined,
@@ -235,5 +248,27 @@ export async function sendWebhookCallback(
     headers['X-Nexus-Signature'] = Buffer.from(sig).toString('hex')
   }
 
-  await fetch(url, { method: 'POST', headers, body })
+  try {
+    // Mismo patrón que `fireTelegram`/`fireSlack`/`fireWebhook` (QA B3): el
+    // timer de `abortableFetch` NO se limpia hasta después de leer el cuerpo
+    // completo de la respuesta. La implementación anterior armaba su propio
+    // `AbortController` y hacía `clearTimeout` antes de `res.text()` en la
+    // rama de error — un servidor que responde el header pero cuelga el
+    // cuerpo bloqueaba el worker indefinidamente con el timeout ya desarmado.
+    const { res, clear } = await abortableFetch(url, { method: 'POST', headers, body }, CALLBACK_TIMEOUT_MS)
+    try {
+      if (!res.ok) {
+        const responseText = await res.text().catch(() => '')
+        throw new WebhookStatusError(`el servidor respondió con estado ${res.status}: ${responseText.slice(0, 200)}`)
+      }
+    } finally {
+      clear()
+    }
+  } catch (err: any) {
+    if (err instanceof WebhookStatusError) throw err
+    // `abortableFetch` ya traduce timeout/errores de red a un mensaje legible
+    // propio (incluye "timeout" o "error de red"); lo re-envolvemos con el
+    // prefijo de contexto sin perder la causa original.
+    throw new Error(`falla de red al entregar webhook: ${err?.message ?? String(err)}`)
+  }
 }

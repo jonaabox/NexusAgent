@@ -11,12 +11,13 @@ import { prisma } from '../../config/database'
 import { validateWorkflow } from './workflow-validation'
 
 const NodeSchema = z.object({
-  id:           z.string(),
-  nodeType:     z.enum(['agent', 'connector']),
-  agentId:      z.string().optional(),
-  connectorId:  z.string().optional(),
-  x:            z.number(),
-  y:            z.number(),
+  id:              z.string(),
+  nodeType:        z.enum(['agent', 'connector', 'approval']),
+  agentId:         z.string().optional(),
+  connectorId:     z.string().optional(),
+  approvalMessage: z.string().max(500).optional(),
+  x:               z.number(),
+  y:               z.number(),
 })
 
 const EdgeSchema = z.object({
@@ -169,7 +170,25 @@ export async function workflowsRoutes(app: FastifyInstance) {
     const existing = await prisma.workflowDefinition.findFirst({ where: { id, tenantId } })
     if (!existing) return reply.status(404).send({ error: 'Not found' })
 
-    await prisma.workflowDefinition.delete({ where: { id } })
+    const runsCount = await prisma.workflowRun.count({
+      where: { workflowId: id, tenantId },
+    })
+    if (runsCount > 0) {
+      return reply.status(409).send({
+        error: 'No se puede eliminar este flujo porque tiene ejecuciones asociadas.',
+      })
+    }
+
+    try {
+      await prisma.workflowDefinition.delete({ where: { id } })
+    } catch (err: any) {
+      if (err.code === 'P2003') {
+        return reply.status(409).send({
+          error: 'No se puede eliminar este flujo porque tiene registros dependientes en la base de datos.',
+        })
+      }
+      throw err
+    }
     return reply.status(204).send()
   })
 }

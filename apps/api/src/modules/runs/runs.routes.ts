@@ -21,6 +21,8 @@ export async function runsRoutes(app: FastifyInstance) {
       externalType: r.externalType,
       currentStep:  r.currentStep,
       error:        r.error,
+      parentRunId:  r.parentRunId,
+      haltedAtNodeId: r.haltedAtNodeId,
       createdAt:    r.createdAt,
       completedAt:  r.completedAt,
     })))
@@ -41,6 +43,12 @@ export async function runsRoutes(app: FastifyInstance) {
       phase:       run.phase,
       currentStep: run.currentStep,
       error:       run.error,
+      parentRunId: run.parentRunId,
+      ancestorRunIds: run.ancestorRunIds,
+      startFromNodeId: run.startFromNodeId,
+      haltedAtNodeId: run.haltedAtNodeId,
+      gateDecidedBy: run.gateDecidedBy,
+      gateFeedback:  run.gateFeedback,
       artifacts:   run.artifacts.map((a) => ({
         step:      a.step,
         nodeId:    a.nodeId,

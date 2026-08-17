@@ -20,6 +20,7 @@ import { prisma } from '../../../config/database'
 
 const RUNNING_TIMEOUT_MS = 10 * 60 * 1000  // 10 minutos sin avanzar `updatedAt`
 const QUEUED_TIMEOUT_MS  = 30 * 60 * 1000  // 30 minutos sin que ningún worker lo tome
+const GATE_TIMEOUT_MS    = 7 * 24 * 60 * 60 * 1000 // 7 días sin respuesta humana (ADR 0010)
 const SWEEP_INTERVAL_MS  = 2 * 60 * 1000   // cada 2 minutos
 
 const RUNNING_TIMEOUT_ERROR =
@@ -27,6 +28,9 @@ const RUNNING_TIMEOUT_ERROR =
 
 const QUEUED_TIMEOUT_ERROR =
   "El run quedó en 'queued' más de 30 minutos sin que ningún worker lo tomara. Verificá que el proceso de la API esté corriendo y que Redis esté accesible."
+
+const GATE_TIMEOUT_ERROR =
+  "La compuerta de aprobación expiró después de 7 días sin haber recibido una respuesta humana."
 
 async function sweepStaleRuns(): Promise<void> {
   try {
@@ -61,9 +65,21 @@ async function sweepStaleRuns(): Promise<void> {
       },
     })
 
-    if (runningResult.count > 0 || queuedResult.count > 0) {
+    const gateResult = await prisma.workflowRun.updateMany({
+      where: {
+        phase:     'awaiting_gate',
+        updatedAt: { lt: new Date(now.getTime() - GATE_TIMEOUT_MS) },
+      },
+      data: {
+        phase:       'failed',
+        error:       GATE_TIMEOUT_ERROR,
+        completedAt: now,
+      },
+    })
+
+    if (runningResult.count > 0 || queuedResult.count > 0 || gateResult.count > 0) {
       console.log(
-        `[stale-runs-sweeper] marcados como failed: ${runningResult.count} running, ${queuedResult.count} queued`,
+        `[stale-runs-sweeper] marcados como failed: ${runningResult.count} running, ${queuedResult.count} queued, ${gateResult.count} awaiting_gate`,
       )
     }
   } catch (err) {
