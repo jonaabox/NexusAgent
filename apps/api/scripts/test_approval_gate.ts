@@ -1,8 +1,12 @@
+// Script manual de humo para el ítem 1.12 (ADR 0010). Vive FUERA de `src/`
+// (tsconfig.json de @nexus/api sólo incluye `src`) para no compilarse ni
+// empaquetarse en un build de producción. Corre datos reales y gasta cuota
+// de NVIDIA NIM: no es parte de ningún pipeline de CI, se invoca a mano con
+// `tsx apps/api/scripts/test_approval_gate.ts` desde la raíz del repo.
 import 'dotenv/config'
-import { prisma } from './config/database'
-import { startWorkflowRun } from './modules/workflows/services/run-workflow.service'
-import { executionQueue } from './modules/workflows/services/run-workflow.service'
-import { encryptSecret } from './utils/secrets'
+import { prisma } from '../src/config/database'
+import { startWorkflowRun } from '../src/modules/workflows/services/run-workflow.service'
+import { encryptSecret } from '../src/utils/secrets'
 
 async function delay(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -79,8 +83,8 @@ async function testApprovalGate() {
   let parentRunLoaded = null
   for (let i = 0; i < 20; i++) {
     await delay(1000)
-    parentRunLoaded = await prisma.workflowRun.findUnique({
-      where: { id: parentRunId },
+    parentRunLoaded = await prisma.workflowRun.findFirst({
+      where: { id: parentRunId, tenantId },
       include: { artifacts: true },
     })
     console.log(`- Intento ${i + 1}: fase actual del run padre = ${parentRunLoaded?.phase}`)
@@ -156,8 +160,8 @@ async function testApprovalGate() {
   let childRunLoaded = null
   for (let i = 0; i < 20; i++) {
     await delay(1000)
-    childRunLoaded = await prisma.workflowRun.findUnique({
-      where: { id: childRunId },
+    childRunLoaded = await prisma.workflowRun.findFirst({
+      where: { id: childRunId, tenantId },
       include: { artifacts: true },
     })
     console.log(`- Intento ${i + 1}: fase actual del run hijo = ${childRunLoaded?.phase}`)
@@ -212,10 +216,9 @@ async function testApprovalGate() {
   })
   console.log(`Creado run obsoleto ficticio ID: ${staleRun.id} con fecha de hace 8 días.`)
 
-  // Importar y ejecutar el sweeper directamente para verificar
-  const { startStaleRunSweeper } = require('./modules/workflows/workers/stale-runs.sweeper')
-  // Hacemos el barrido manual llamando a la función interna (o dejando que la importación corra si tiene autostart)
-  // Como sweepStaleRuns no está exportado, creamos un barrido idéntico al del sweeper sobre nuestro run
+  // `sweepStaleRuns` no está exportado (es interno del módulo del sweeper):
+  // replicamos acá el mismo `updateMany` para verificar el comportamiento
+  // sin importar un módulo que arranca un `setInterval` real.
   const now = new Date()
   const gateTimeoutMs = 7 * 24 * 60 * 60 * 1000
   const sweepResult = await prisma.workflowRun.updateMany({
@@ -235,7 +238,7 @@ async function testApprovalGate() {
     throw new Error('El sweeper no barrió el run obsoleto.')
   }
 
-  const sweptRun = await prisma.workflowRun.findUnique({ where: { id: staleRun.id } })
+  const sweptRun = await prisma.workflowRun.findFirst({ where: { id: staleRun.id, tenantId } })
   console.log(`- Run obsoleto post-barrido: phase = ${sweptRun?.phase}, error = "${sweptRun?.error}"`)
   if (sweptRun?.phase !== 'failed' || !sweptRun.error?.includes('expiró después de 7 días')) {
     throw new Error('El estado resultante del mock de sweep es incorrecto.')

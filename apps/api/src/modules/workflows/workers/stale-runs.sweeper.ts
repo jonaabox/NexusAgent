@@ -10,8 +10,12 @@ import { prisma } from '../../../config/database'
 // (API caída, Redis inaccesible, etc.) — un problema distinto, con un umbral
 // más laxo porque un pico de cola legítimo también puede tardar.
 //
-// `awaiting_approval` queda deliberadamente afuera: esperar a un humano no es
-// estar colgado.
+// `awaiting_approval` queda deliberadamente afuera: ese run ya ejecutó todo lo
+// dibujado y sólo le falta una firma — esperar a un humano ahí no es estar
+// colgado. `awaiting_gate` SÍ entra al barrido, con su propio umbral de 7
+// días: a diferencia de `awaiting_approval`, todavía tiene trabajo real
+// pendiente aguas abajo que nadie va a ejecutar nunca si nadie decide la
+// compuerta (ADR 0010) — un flujo lógico abandonado ahí sí es un "colgado".
 //
 // Las escrituras son `updateMany` condicionadas por fase, no un loop de
 // `update` por fila: son atómicas y no les importa si otra instancia de este

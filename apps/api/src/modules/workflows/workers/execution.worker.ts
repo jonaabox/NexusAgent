@@ -30,6 +30,7 @@ import {
   type WorkflowNode,
   type ConnectorType,
   type PredecessorOutput,
+  type RunPhase,
 } from '@nexus/agent-core'
 import {
   resolveAgentModelConfig,
@@ -100,8 +101,6 @@ export const executionWorker = new Worker<ExecutionJob>(
       await failRun(runId, tenantId, describeEmptySequence())
       return
     }
-
-    console.log(`[Worker Debug] Steps resolved:`, steps.map((n) => `${n.id} (${n.nodeType})`))
 
     let startIndex = 0
     if (run.startFromNodeId) {
@@ -205,7 +204,7 @@ export const executionWorker = new Worker<ExecutionJob>(
     }
     const ancestorArtifacts = ancestorIds.length > 0
       ? await prisma.agentArtifact.findMany({
-          where: { runId: { in: ancestorIds } },
+          where: { runId: { in: ancestorIds }, run: { tenantId } },
           orderBy: { step: 'asc' },
         })
       : []
@@ -300,7 +299,6 @@ export const executionWorker = new Worker<ExecutionJob>(
 
     for (let step = startIndex; step < steps.length; step++) {
       const node = steps[step]
-      console.log(`[Worker Debug] Processing step index ${step}: nodeId = ${node.id}, type = ${node.nodeType}`)
 
       if (node.nodeType === 'approval') {
         if (context.triggerType === 'test-chat') {
@@ -308,11 +306,18 @@ export const executionWorker = new Worker<ExecutionJob>(
           continue
         }
 
+        // Corte terminal (ADR 0010): condicional al lease (ADR 0004) y
+        // acotado por tenantId (invariante 1). `completedAt` y `currentStep`
+        // se escriben ACÁ y ninguna transición posterior los pisa: un run en
+        // fase terminal `awaiting_gate` con `completedAt: null` se vería
+        // inconsistente con el resto de las transiciones terminales.
         const halt = await prisma.workflowRun.updateMany({
-          where: { id: runId, phase: 'running' },
+          where: { id: runId, tenantId, phase: 'running' },
           data: {
             phase: 'awaiting_gate',
             haltedAtNodeId: node.id,
+            currentStep: step,
+            completedAt: new Date(),
           },
         })
         if (halt.count > 0 && run.webhookUrl) {
@@ -383,10 +388,12 @@ export const executionWorker = new Worker<ExecutionJob>(
         })
 
         outputsByNodeId.set(node.id, {
-          nodeId:  node.id,
-          label:   labelByNodeId.get(node.id)!,
-          agentId: agent.id,
-          content: response.content,
+          nodeId:    node.id,
+          label:     labelByNodeId.get(node.id)!,
+          agentId:   agent.id,
+          agentName: agent.name,
+          agentRole: agent.roleName,
+          content:   response.content,
         })
 
         // Avanzar el paso: condicional al lease. Si el barrido de runs
@@ -409,12 +416,14 @@ export const executionWorker = new Worker<ExecutionJob>(
       const contributing = predecessors.filter(
         (p): p is PredecessorOutput & { content: string } => p.content !== null,
       )
-      const agentNames = contributing
-        .map((p) => (p.agentId ? agentsById.get(p.agentId)?.name : undefined))
-        .filter((x): x is string => !!x)
-      const agentRoles = contributing
-        .map((p) => (p.agentId ? agentsById.get(p.agentId)?.roleName : undefined))
-        .filter((x): x is string => !!x)
+      // Leído directo del `PredecessorOutput`, no de `agentsById` (ALTO 3):
+      // en un run hijo, `agentsById` sólo contiene los agentes del tramo
+      // propio (`pending`), no los agentes sembrados desde el run padre. Un
+      // predecesor sembrado no está en `agentsById` y `agentsById.get(...)`
+      // devolvería `undefined` — mensaje real con `{{agent.name}}` vacío,
+      // irreversible porque los conectores no tienen reintento (ADR 0008).
+      const agentNames = contributing.map((p) => p.agentName).filter((x): x is string => !!x)
+      const agentRoles = contributing.map((p) => p.agentRole).filter((x): x is string => !!x)
 
       const vars: Record<string, string> = {
         'run.id':             run.id,
@@ -603,7 +612,7 @@ async function notifyWebhook(
     haltedAtNodeId?: string | null
     parentRunId?: string | null
   },
-  phase: string,
+  phase: RunPhase,
 ) {
   if (!run.webhookUrl) return
 
@@ -613,7 +622,7 @@ async function notifyWebhook(
     await sendWebhookCallback(run.webhookUrl, run.webhookSecret ?? undefined, {
       runId:        run.id,
       workflowId:   run.workflowId,
-      phase:        phase as any,
+      phase,
       externalId:   run.externalId ?? undefined,
       externalType: run.externalType ?? undefined,
       artifacts:    artifacts.map((a) => ({

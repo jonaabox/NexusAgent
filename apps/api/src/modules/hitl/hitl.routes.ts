@@ -1,13 +1,23 @@
 /**
  * HITL (Human-in-the-Loop) routes.
- * Human agents approve or reject artifacts before they're sent via connectors.
- * Can be called from the NexusAgent UI or from InmueblePro's own dashboard.
+ * Human agents approve or reject artifacts before they're sent via connectors,
+ * y aprueban o rechazan compuertas de aprobación que cortan un flujo en dos
+ * runs (ADR 0010). Puede llamarse desde la UI de NexusAgent o desde el
+ * dashboard propio de InmueblePro.
  */
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { prisma } from '../../config/database'
 import { notifyWebhook } from '../workflows/workers/execution.worker'
-import { startWorkflowRun } from '../workflows/services/run-workflow.service'
+import { createRun, enqueue } from '../workflows/services/run-workflow.service'
+import type { WorkflowContext, WorkflowNode } from '@nexus/agent-core'
+
+const GateDecisionBody = z.object({
+  feedback: z.string().max(2000).optional(),
+})
+
+const GATE_NOT_WAITING_ERROR =
+  'Este run no está esperando la aprobación de una compuerta (ya se aprobó, se rechazó, o el barrido lo cerró).'
 
 export async function hitlRoutes(app: FastifyInstance) {
   // GET /hitl/pending — list all artifacts awaiting approval for this tenant
@@ -130,134 +140,180 @@ export async function hitlRoutes(app: FastifyInstance) {
     return reply.send({ ok: true })
   })
 
-  // GET /hitl/gates — list all runs awaiting gate decision for this tenant
+  // GET /hitl/gates — list all runs awaiting gate decision for this tenant.
+  //
+  // Hoy la aprueba cualquier usuario autenticado del tenant; el filtro por
+  // rol es 1.16, atado a 3.7.
   app.get('/hitl/gates', { onRequest: [app.authenticate] }, async (req, reply) => {
     const { tenantId } = req.user as { tenantId: string }
 
     const runs = await prisma.workflowRun.findMany({
       where:   { tenantId, phase: 'awaiting_gate' },
       include: {
+        artifacts: { orderBy: { step: 'asc' } },
         workflow:  { select: { name: true, nodes: true } },
       },
       orderBy: { createdAt: 'desc' },
     })
 
     return reply.send(runs.map((r) => {
-      const nodes = r.workflow.nodes as any[] ?? []
+      const nodes = (r.workflow.nodes as unknown as WorkflowNode[]) ?? []
       const gateNode = nodes.find((n) => n.id === r.haltedAtNodeId)
       return {
-        runId:          r.id,
-        workflowName:   r.workflow.name,
-        externalId:     r.externalId,
-        externalType:   r.externalType,
-        context:        r.context,
-        haltedAtNodeId: r.haltedAtNodeId,
+        runId:           r.id,
+        workflowId:      r.workflowId,
+        workflowName:    r.workflow.name,
+        gateNodeId:      r.haltedAtNodeId,
         approvalMessage: gateNode?.approvalMessage ?? null,
-        createdAt:      r.createdAt,
+        externalId:      r.externalId,
+        externalType:    r.externalType,
+        context:         r.context,
+        parentRunId:     r.parentRunId,
+        ancestorRunIds:  r.ancestorRunIds,
+        artifacts:       r.artifacts.map((a) => ({
+          id:        a.id,
+          step:      a.step,
+          nodeId:    a.nodeId,
+          agentName: a.agentName,
+          agentRole: a.agentRole,
+          content:   a.content,
+          approved:  a.approved,
+        })),
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
       }
     }))
   })
 
-  // POST /hitl/gates/:runId/approve — approve the gate and chain the child run
+  // POST /hitl/gates/:runId/approve — approve the gate and chain the child run.
+  //
+  // Reclamo del padre, firma de sus artefactos y creación del run hijo viven
+  // en UNA sola transacción (ver `createRun` en run-workflow.service.ts): si
+  // el hijo no se puede crear, la transacción entera hace rollback y el padre
+  // queda `awaiting_gate` de nuevo — nunca `complete` sin hijo. El `enqueue`
+  // del job va DESPUÉS del commit: si el proceso muere entre el commit y el
+  // encolado, el hijo queda `queued` sin job y el barrido de runs colgados lo
+  // cierra con causa legible, sin compensación manual.
   app.post('/hitl/gates/:runId/approve', { onRequest: [app.authenticate] }, async (req, reply) => {
     const { tenantId, userId } = req.user as { tenantId: string; userId: string }
     const { runId } = req.params as { runId: string }
-    const { feedback } = (req.body as { feedback?: string }) ?? {}
 
-    const parentRun = await prisma.workflowRun.findFirst({
+    const body = GateDecisionBody.safeParse(req.body ?? {})
+    if (!body.success) return reply.status(400).send({ error: body.error.flatten() })
+
+    const run = await prisma.workflowRun.findFirst({
       where: { id: runId, tenantId },
     })
-    if (!parentRun) return reply.status(404).send({ error: 'Run not found' })
-    if (parentRun.phase !== 'awaiting_gate') {
-      return reply.status(409).send({ error: 'Este run ya no está esperando en una compuerta.' })
+    if (!run) return reply.status(404).send({ error: 'Run not found' })
+    if (run.phase !== 'awaiting_gate') {
+      return reply.status(409).send({ error: GATE_NOT_WAITING_ERROR })
+    }
+    if (!run.haltedAtNodeId) {
+      return reply.status(409).send({
+        error: 'Este run está en awaiting_gate sin nodo de compuerta registrado; no se puede continuar.',
+      })
     }
 
-    try {
-      const childInfo = await prisma.$transaction(async (tx) => {
-        const claim = await tx.workflowRun.updateMany({
-          where: { id: runId, tenantId, phase: 'awaiting_gate' },
-          data: {
-            phase: 'complete',
-            completedAt: new Date(),
-            gateDecidedBy: userId,
-            gateFeedback: feedback ?? null,
-          },
-        })
-        if (claim.count === 0) {
-          throw new Error('gate_already_decided')
-        }
+    const result = await prisma.$transaction(async (tx) => {
+      const claim = await tx.workflowRun.updateMany({
+        where: { id: run.id, tenantId, phase: 'awaiting_gate' },
+        data: {
+          phase:         'complete',
+          gateDecidedBy: userId,
+          gateFeedback:  body.data.feedback ?? null,
+        },
+      })
+      // Otro request ganó la carrera (doble aprobación, o el barrido de 7
+      // días cerró la compuerta entre la lectura de arriba y acá): no
+      // creamos ningún hijo ni tocamos ningún artefacto.
+      if (claim.count === 0) return null
 
-        return {
-          workflowId: parentRun.workflowId,
-          context: parentRun.context as any,
-          webhookUrl: parentRun.webhookUrl ?? undefined,
-          webhookSecret: parentRun.webhookSecret ?? undefined,
-          parent: {
-            runId: parentRun.id,
-            startFromNodeId: parentRun.haltedAtNodeId!,
-            ancestorRunIds: [...parentRun.ancestorRunIds, parentRun.id],
-          },
-        }
+      // Firmar el tramo del padre: la aprobación de la compuerta aprueba
+      // también los `AgentArtifact` sin firmar de ese tramo (ADR 0010) — la
+      // firma es sobre el tramo, no sobre cada artefacto.
+      await tx.agentArtifact.updateMany({
+        where: { runId: run.id, approved: false },
+        data:  { approved: true, approvedBy: userId, approvedAt: new Date() },
       })
 
-      const childRun = await startWorkflowRun({
+      const child = await createRun(tx, {
         tenantId,
-        workflowId: childInfo.workflowId,
-        context: childInfo.context,
-        webhookUrl: childInfo.webhookUrl,
-        webhookSecret: childInfo.webhookSecret,
-        parent: childInfo.parent,
+        workflowId: run.workflowId,
+        context:    run.context as unknown as WorkflowContext,
+        webhookUrl: run.webhookUrl ?? undefined,
+        webhookSecret: run.webhookSecret ?? undefined,
+        parent: {
+          runId:           run.id,
+          startFromNodeId: run.haltedAtNodeId!,
+          ancestorRunIds:  [...run.ancestorRunIds, run.id],
+        },
       })
+      return child
+    })
 
-      return reply.send({ ok: true, childRunId: childRun.runId })
-    } catch (err: any) {
-      if (err.message === 'gate_already_decided') {
-        return reply.status(409).send({ error: 'Este run ya no está esperando en una compuerta.' })
-      }
-      throw err
-    }
+    if (!result) return reply.status(409).send({ error: GATE_NOT_WAITING_ERROR })
+
+    // Fuera de la transacción, después del commit (ver comentario de la ruta).
+    await enqueue({ runId: result.runId, tenantId, workflowId: run.workflowId })
+
+    // No se dispara el webhook del padre acá: decirle `complete` al
+    // integrador mientras el flujo lógico sigue corriendo sería mentira. El
+    // hijo notifica cuando termine, y lleva `parentRunId` para correlacionar.
+    return reply.send({
+      ok:          true,
+      runId:       run.id,
+      gateNodeId:  run.haltedAtNodeId,
+      childRunId:  result.runId,
+      childPhase:  'queued',
+    })
   })
 
-  // POST /hitl/gates/:runId/reject — reject the gate and mark the run as failed
+  // POST /hitl/gates/:runId/reject — reject the gate and mark the run as failed.
+  // El rechazo es definitivo: no hay hijo, y los artefactos del padre quedan
+  // sin firmar porque nadie los aprobó.
   app.post('/hitl/gates/:runId/reject', { onRequest: [app.authenticate] }, async (req, reply) => {
     const { tenantId, userId } = req.user as { tenantId: string; userId: string }
     const { runId } = req.params as { runId: string }
-    const { feedback } = (req.body as { feedback?: string }) ?? {}
 
-    const parentRun = await prisma.workflowRun.findFirst({
+    const body = GateDecisionBody.safeParse(req.body ?? {})
+    if (!body.success) return reply.status(400).send({ error: body.error.flatten() })
+
+    const run = await prisma.workflowRun.findFirst({
       where: { id: runId, tenantId },
     })
-    if (!parentRun) return reply.status(404).send({ error: 'Run not found' })
-    if (parentRun.phase !== 'awaiting_gate') {
-      return reply.status(409).send({ error: 'Este run ya no está esperando en una compuerta.' })
+    if (!run) return reply.status(404).send({ error: 'Run not found' })
+    if (run.phase !== 'awaiting_gate') {
+      return reply.status(409).send({ error: GATE_NOT_WAITING_ERROR })
+    }
+    if (!run.haltedAtNodeId) {
+      return reply.status(409).send({
+        error: 'Este run está en awaiting_gate sin nodo de compuerta registrado; no se puede continuar.',
+      })
     }
 
-    const claim = await prisma.workflowRun.updateMany({
-      where: { id: runId, tenantId, phase: 'awaiting_gate' },
+    const errorMessage =
+      `Compuerta rechazada en el nodo ${run.haltedAtNodeId} por el usuario ${userId}: ${body.data.feedback ?? 'sin comentario'}`
+        .slice(0, 1000)
+
+    // No toca `completedAt`: ya se escribió al cortar en la compuerta.
+    const rejected = await prisma.workflowRun.updateMany({
+      where: { id: run.id, tenantId, phase: 'awaiting_gate' },
       data: {
-        phase: 'failed',
-        error: `Rejected at gate: ${feedback ?? 'no feedback'}`,
-        completedAt: new Date(),
+        phase:         'failed',
+        error:         errorMessage,
         gateDecidedBy: userId,
-        gateFeedback: feedback ?? null,
+        gateFeedback:  body.data.feedback ?? null,
       },
     })
+    if (rejected.count === 0) return reply.status(409).send({ error: GATE_NOT_WAITING_ERROR })
 
-    if (claim.count === 0) {
-      return reply.status(409).send({ error: 'Este run ya no está esperando en una compuerta.' })
-    }
-
-    if (parentRun.webhookUrl) {
+    if (run.webhookUrl) {
       await notifyWebhook(
-        {
-          ...parentRun,
-          error: `Rejected at gate: ${feedback ?? 'no feedback'}`,
-          tenantId,
-        },
+        { ...run, error: errorMessage },
         'failed',
       )
     }
 
-    return reply.send({ ok: true })
+    return reply.send({ ok: true, runId: run.id, gateNodeId: run.haltedAtNodeId })
   })
 }
